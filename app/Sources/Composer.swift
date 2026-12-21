@@ -139,6 +139,7 @@ final class Composer {
         if composing { commit(.enter, client: client) }
         settle(client: client)
         finalize(all: true)
+        engine.settle()   // the recent words are forgotten below: no correction can follow
         reset()
         display.hide()
     }

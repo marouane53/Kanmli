@@ -206,6 +206,23 @@ final class Engine {
     /// Writing profiles: `My writing.kanmli` (`.lyprofile` files of version 0.3 load too).
     static let profileExtension = "kanmli"
 
+    /// Where the listing of a profile saved at `profile` goes: `<name> - listing.txt` next to it.
+    /// `replacing`: the profile was there already (the save panel asked before replacing it), so its
+    /// listing is replaced with it. For a new profile, a file that already has the listing's name is
+    /// someone else's: it is kept, and the listing gets the first free name (`<name> - listing 2.txt`).
+    static func listingURL(for profile: URL, replacing: Bool) -> URL {
+        let stem = profile.deletingPathExtension().lastPathComponent
+        let folder = profile.deletingLastPathComponent()
+        let usual = folder.appendingPathComponent("\(stem) - listing.txt")
+        if replacing { return usual }
+        var url = usual, n = 2
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = folder.appendingPathComponent("\(stem) - listing \(n).txt")
+            n += 1
+        }
+        return url
+    }
+
     /// `$KANMLI_HOME` is set (tests, `--top`): nothing is copied from an earlier build.
     static var homeIsOverridden: Bool {
         !(ProcessInfo.processInfo.environment["KANMLI_HOME"] ?? "").isEmpty
@@ -305,6 +322,9 @@ final class Engine {
         guard let kn else { return }
         _ = key.withCString { k in word.withCString { w in kanmli_cancel_weak(kn, k, w) } }
     }
+
+    /// Typing ended in the text field: the plain-Space votes still waiting for a correction are written.
+    func settle() { if let kn { kanmli_settle(kn) } }
 
     /// Letters for 1–2 Latin characters typed inside an Arabic word (pos 0 start, 1 middle, 2 end).
     func letters(_ latin: String, pos: Int) -> [String] {

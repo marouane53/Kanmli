@@ -484,6 +484,17 @@ do {   // route a: reopen with Backspace, edit the Latin, commit another word
     }
 }
 
+do {   // the score: a word reopened with Backspace and chosen again is one word
+    let (t, e, _) = learningTypist()
+    t.type("salam ")
+    t.key(Key.delete); t.key(Key.delete)
+    check(t.composer.composing, "precondition: Backspace twice reopens the word")
+    t.key(Key.down); t.key(Key.space)
+    let s = e.score(days: 7)
+    check(s.committed == 1 && s.picked == 1 && s.kept == 0, "a reopened word counts once in the score", "\(s)")
+    e.close()
+}
+
 do {   // route c: reopen, erase, retype with another spelling
     let (t, e, dir) = learningTypist()
     t.type("9dim ")
@@ -558,6 +569,18 @@ do {   // forget one item, and everything
     e2.forget()
     check(e2.recent(5).isEmpty, "Forget everything empties the list")
     e2.close()
+}
+
+do {   // typing ends here: the plain-Space votes still waiting are written (a killed process never closes)
+    let (t, e, dir) = learningTypist()
+    t.type("salam ")
+    let journal = dir.appendingPathComponent("journal.t3j")
+    let size = { ((try? FileManager.default.attributesOfItem(atPath: journal.path))?[.size] as? Int) ?? 0 }
+    e.flush()
+    check(size() == 0, "a plain-Space vote waits while a correction can still follow", "journal: \(size()) bytes")
+    t.composer.deactivate(client: t.client)
+    e.flush()
+    check(size() == 128, "leaving the text field writes the waiting plain-Space vote", "journal: \(size()) bytes")
 }
 
 // MARK: - A learned correction survives a restart of the process
@@ -647,6 +670,24 @@ do {
     check(e3.baseInfo().source == "bundled" && e3.top("9dim") == "قديم", "a packaged profile is the base of a fresh install")
     e3.close()
     try? FileManager.default.removeItem(at: root)
+}
+
+do {   // Save my writing: the listing does not replace a file that is not the profile's own listing
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("kanmli-listing-\(UUID().uuidString)")
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let file = dir.appendingPathComponent("My writing.kanmli")
+    let usual = dir.appendingPathComponent("My writing - listing.txt")
+    check(Engine.listingURL(for: file, replacing: false).path == usual.path, "the listing goes next to the profile")
+    try? "someone's notes".write(to: usual, atomically: true, encoding: .utf8)
+    let second = Engine.listingURL(for: file, replacing: false)
+    check(second.lastPathComponent == "My writing - listing 2.txt",
+          "a new profile's listing keeps a file that already has its name", second.lastPathComponent)
+    try? "more notes".write(to: second, atomically: true, encoding: .utf8)
+    check(Engine.listingURL(for: file, replacing: false).lastPathComponent == "My writing - listing 3.txt",
+          "and the next free name after that")
+    check(Engine.listingURL(for: file, replacing: true).path == usual.path, "a replaced profile's listing is replaced with it")
+    try? fm.removeItem(at: dir)
 }
 
 // MARK: - The default word list and an earlier build's data
