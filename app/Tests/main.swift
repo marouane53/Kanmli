@@ -484,6 +484,17 @@ do {   // route a: reopen with Backspace, edit the Latin, commit another word
     }
 }
 
+do {   // the score: a word reopened with Backspace and chosen again is one word
+    let (t, e, _) = learningTypist()
+    t.type("salam ")
+    t.key(Key.delete); t.key(Key.delete)
+    check(t.composer.composing, "precondition: Backspace twice reopens the word")
+    t.key(Key.down); t.key(Key.space)
+    let s = e.score(days: 7)
+    check(s.committed == 1 && s.picked == 1 && s.kept == 0, "a reopened word counts once in the score", "\(s)")
+    e.close()
+}
+
 do {   // route c: reopen, erase, retype with another spelling
     let (t, e, dir) = learningTypist()
     t.type("9dim ")
