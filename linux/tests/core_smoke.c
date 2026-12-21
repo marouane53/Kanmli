@@ -9,9 +9,12 @@
 static int check(Kanmli *kn, const char *latin, const char *want) {
     for (const char *p = latin; *p; p++) kanmli_push(kn, (unsigned char)*p);
     const char *json = kanmli_commit(kn, 0, KANMLI_SPACE);
-    char expected[128];
-    int n = snprintf(expected, sizeof expected, "{\"t\":\"%s\",", want);
-    int ok = json && n > 0 && (size_t)n < sizeof expected && strncmp(json, expected, (size_t)n) == 0;
+    // The word, the Latin text that arrived and the Space flag, in any key order.
+    char want_t[128], want_latin[128];
+    int n = snprintf(want_t, sizeof want_t, "\"t\":\"%s\"", want);
+    int m = snprintf(want_latin, sizeof want_latin, "\"latin\":\"%s\"", latin);
+    int ok = json && n > 0 && (size_t)n < sizeof want_t && m > 0 && (size_t)m < sizeof want_latin &&
+             strstr(json, want_t) && strstr(json, want_latin) && strstr(json, "\"space\":true");
     printf("%s %s -> %s\n", ok ? "ok  " : "FAIL", latin, json ? json : "(null)");
     kanmli_clear_context(kn);
     return ok;
@@ -34,8 +37,10 @@ int main(int argc, char **argv) {
         kanmli_close(kn);
         return 1;
     }
+    kanmli_set_dialect(kn, KANMLI_STANDARD);
+    int ok = kanmli_dialect(kn) == KANMLI_STANDARD;
     kanmli_set_dialect(kn, KANMLI_DARIJA);
-    int ok = 1;
+    ok &= kanmli_dialect(kn) == KANMLI_DARIJA;
     ok &= check(kn, "slm", "سلام");
     ok &= check(kn, "labas", "لاباس");
     ok &= check(kn, "bghit", "بغيت");
