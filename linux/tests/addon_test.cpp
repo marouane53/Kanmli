@@ -195,9 +195,9 @@ void run(Instance &inst) {
     type("salam");
     {
         auto *pageable = dynamic_cast<PageableCandidateList *>(ic->inputPanel().candidateList().get());
-        CHECK(pageable && pageable->size() > 5);
+        CHECK(pageable && total() > 5);
         pageable->setPage(1);
-        std::string shown = pageable->candidate(5).text().toString();
+        std::string shown = candidateFromAll(5);
         frontend->call<ITestFrontend::pushCommitExpectation>(shown + " ");
         press(Key(FcitxKey_space));
     }
@@ -211,7 +211,7 @@ void run(Instance &inst) {
 
     // Switching to another input method keeps the highlighted word.
     type("slm");
-    frontend->call<ITestFrontend::pushCommitExpectation>("\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85");
+    frontend->call<ITestFrontend::pushCommitExpectation>("\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85 ");
     instance->setCurrentInputMethod(ic, "testim", false);
     CHECK(preedit().empty());
     instance->setCurrentInputMethod(ic, "kanmli", false);
@@ -254,6 +254,7 @@ int main() {
         // Fcitx5 builds its own group at start, so the group is set once it runs.
         InputMethodGroup group("Default");
         group.inputMethodList().emplace_back("kanmli");
+        group.inputMethodList().emplace_back("testim");
         group.setDefaultInputMethod("kanmli");
         instance.inputMethodManager().setGroup(group);
         run(instance);

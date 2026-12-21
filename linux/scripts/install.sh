@@ -9,7 +9,7 @@
 # Needs: fcitx5, cmake, a C++ compiler, Rust (rustup), curl.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
-BUILD="$ROOT/build/linux"
+BUILD="$ROOT/build/linux-install"
 ENABLE=0
 RESTART=1
 for arg in "$@"; do
