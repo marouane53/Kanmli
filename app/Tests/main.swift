@@ -672,6 +672,24 @@ do {
     try? FileManager.default.removeItem(at: root)
 }
 
+do {   // Save my writing: the listing does not replace a file that is not the profile's own listing
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("kanmli-listing-\(UUID().uuidString)")
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let file = dir.appendingPathComponent("My writing.kanmli")
+    let usual = dir.appendingPathComponent("My writing - listing.txt")
+    check(Engine.listingURL(for: file, replacing: false).path == usual.path, "the listing goes next to the profile")
+    try? "someone's notes".write(to: usual, atomically: true, encoding: .utf8)
+    let second = Engine.listingURL(for: file, replacing: false)
+    check(second.lastPathComponent == "My writing - listing 2.txt",
+          "a new profile's listing keeps a file that already has its name", second.lastPathComponent)
+    try? "more notes".write(to: second, atomically: true, encoding: .utf8)
+    check(Engine.listingURL(for: file, replacing: false).lastPathComponent == "My writing - listing 3.txt",
+          "and the next free name after that")
+    check(Engine.listingURL(for: file, replacing: true).path == usual.path, "a replaced profile's listing is replaced with it")
+    try? fm.removeItem(at: dir)
+}
+
 // MARK: - The default word list and an earlier build's data
 
 do {
