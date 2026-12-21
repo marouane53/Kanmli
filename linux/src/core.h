@@ -21,11 +21,14 @@ struct CandidateList {
     std::string raw;
     bool accepted = true;
     int sel = 0;
-    std::vector<Item> items;   // the raw Latin text is the last item
+    std::vector<Item> items;
+    // The positions in `items` of the choices to show: all items except the raw Latin one.
+    // (The core puts it last, or first once you have chosen the Latin text for a word.)
+    std::vector<int> choiceIndex;
 
     bool empty() const { return items.empty(); }
-    // The choices to show: all items except the raw Latin one.
-    size_t choices() const { return items.empty() ? 0 : items.size() - 1; }
+    size_t choices() const { return choiceIndex.size(); }
+    const Item &choice(size_t i) const { return items[static_cast<size_t>(choiceIndex[i])]; }
 };
 
 struct CommitResult {

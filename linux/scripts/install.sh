@@ -24,7 +24,7 @@ echo "== model"
 "$ROOT/scripts/fetch-model.sh"
 
 echo "== build"
-cmake -S "$ROOT/linux" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+cmake -S "$ROOT/linux" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DKANMLI_TESTS=OFF
 cmake --build "$BUILD"
 
 echo "== install"
@@ -32,6 +32,8 @@ if [ -n "${DESTDIR:-}" ]; then
   cmake --install "$BUILD"
 else
   sudo cmake --install "$BUILD"
+  # cmake wrote this file as root: give it back, so that a later install without sudo works.
+  sudo chown "$(id -u):$(id -g)" "$BUILD/install_manifest.txt" 2>/dev/null || true
 fi
 
 # Add Kanmli to the first input method group of the user's profile. Fcitx5 writes this file when it
@@ -47,12 +49,12 @@ enable_in_profile() {
     return
   fi
   local n
-  n="$(grep -c '^\[Groups/0/Items/' "$profile")"
+  n="$(grep -c '^\[Groups/0/Items/' "$profile" || true)"
   cp "$profile" "$profile.before-kanmli"
   # The new item goes right after the last item of group 0, before the next section.
   awk -v n="$n" '
+    /^\[Groups\/0\/Items\// { in_items = 1; print; next }
     /^\[/ && in_items && !done { print "[Groups/0/Items/" n "]\nName=kanmli\nLayout=\n"; done = 1 }
-    /^\[Groups\/0\/Items\// { in_items = 1 }
     { print }
     END { if (!done) print "\n[Groups/0/Items/" n "]\nName=kanmli\nLayout=" }
   ' "$profile.before-kanmli" > "$profile"
@@ -67,12 +69,19 @@ fi
 if [ "$RESTART" = 1 ]; then
   echo "== restart Fcitx5"
   if systemctl --user cat omarchy-fcitx5.service >/dev/null 2>&1; then
-    [ "$ENABLE" = 1 ] && systemctl --user stop omarchy-fcitx5.service
-    [ "$ENABLE" = 1 ] && enable_in_profile
-    systemctl --user restart omarchy-fcitx5.service
+    # The service starts again even if the profile edit fails.
+    trap 'systemctl --user restart omarchy-fcitx5.service' EXIT
+    if [ "$ENABLE" = 1 ]; then
+      systemctl --user stop omarchy-fcitx5.service
+      enable_in_profile
+    fi
   else
-    [ "$ENABLE" = 1 ] && { pkill -x fcitx5 || true; sleep 1; enable_in_profile; }
-    nohup fcitx5 -d >/dev/null 2>&1 || true
+    if [ "$ENABLE" = 1 ]; then
+      pkill -x fcitx5 || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x fcitx5 >/dev/null || break; sleep 0.5; done
+      enable_in_profile
+    fi
+    fcitx5 -d -r >/dev/null 2>&1 || echo "could not start Fcitx5: start it yourself"
   fi
 elif [ "$ENABLE" = 1 ]; then
   echo "--enable needs Fcitx5 to stop and start: run without --no-restart"

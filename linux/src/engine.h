@@ -30,6 +30,8 @@ private:
     bool handleIdle(fcitx::InputContext *ic, const fcitx::Key &key);
     // Commit the chosen word; `how` is a KANMLI_* commit kind.
     CommitResult commit(fcitx::InputContext *ic, unsigned how);
+    // Drop the word being typed and everything about the text before it.
+    void forget();
     void show(fcitx::InputContext *ic, const CandidateList &list);
     void clear(fcitx::InputContext *ic);
     void move(fcitx::InputContext *ic, int delta);
@@ -37,6 +39,8 @@ private:
 
     fcitx::Instance *instance_;
     std::unique_ptr<Core> core_;
+    // The one word being typed, and the input context it is typed in.
+    fcitx::InputContext *ic_ = nullptr;
     CandidateList list_;
     int selected_ = 0;
     // The arrow keys moved the highlight: Space is then an explicit pick, even of the first word.

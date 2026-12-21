@@ -20,9 +20,13 @@ CandidateList toList(const char *json) {
     if (!json) return list;
     Json j = JsonParser::parse(json);
     list.raw = j.str("raw");
-    list.accepted = j.at("accepted").type == Json::Bool ? j.flag("accepted") : true;
+    // A reply that is not a list (an error) is not accepted.
+    list.accepted = j.at("accepted").type == Json::Bool && j.flag("accepted");
     list.sel = j.integer("sel");
-    for (const Json &i : j.at("items").array) list.items.push_back({i.str("t"), i.str("k")});
+    for (const Json &i : j.at("items").array) {
+        if (i.str("k") != "RawLatin") list.choiceIndex.push_back(static_cast<int>(list.items.size()));
+        list.items.push_back({i.str("t"), i.str("k")});
+    }
     return list;
 }
 
@@ -68,7 +72,9 @@ CandidateList Core::pop() { return kn_ ? toList(kanmli_pop(kn_)) : CandidateList
 CommitResult Core::commit(int index, unsigned how) {
     CommitResult r;
     if (!kn_) return r;
-    Json j = JsonParser::parse(kanmli_commit(kn_, static_cast<uint32_t>(index < 0 ? 0 : index), how));
+    const char *json = kanmli_commit(kn_, static_cast<uint32_t>(index < 0 ? 0 : index), how);
+    if (!json) return r;
+    Json j = JsonParser::parse(json);
     r.text = j.str("t");
     r.space = j.flag("space");
     r.latin = j.str("latin");

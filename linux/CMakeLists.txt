@@ -40,8 +40,10 @@ if(NOT RUST_NATIVE_LIBS)
 endif()
 
 # Each build checks the sources of the core again (cargo skips the work when nothing changed).
+# The command is the one above, so cargo sees the same build and does not compile it twice.
 add_custom_target(kanmli_core_build ALL
-  COMMAND ${CARGO_CMD} build --release --locked --target ${RUST_HOST} --lib
+  COMMAND ${CARGO_CMD} rustc --release --locked --color never --target ${RUST_HOST} --lib
+          -- --print native-static-libs
   WORKING_DIRECTORY "${ROOT}/core" BYPRODUCTS "${RUST_LIB}" USES_TERMINAL)
 add_library(kanmli_core STATIC IMPORTED)
 set_target_properties(kanmli_core PROPERTIES IMPORTED_LOCATION "${RUST_LIB}"
@@ -60,6 +62,7 @@ target_link_libraries(kanmli_lib PUBLIC Fcitx5::Core Fcitx5::Utils kanmli_core)
 
 add_library(kanmli MODULE src/engine.cpp)
 target_link_libraries(kanmli PRIVATE kanmli_lib)
+target_compile_options(kanmli PRIVATE -Wall -Wextra)
 set_target_properties(kanmli PROPERTIES PREFIX "lib" OUTPUT_NAME kanmli)
 
 install(TARGETS kanmli DESTINATION "${FCITX_INSTALL_ADDONDIR}")
@@ -69,6 +72,11 @@ install(FILES "${ROOT}/models/type3arabi.dat" "${ROOT}/data/default-words.tsv"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/kanmli")
 
 # --- Tests ---
+# They need the Fcitx5 test modules and the model; install.sh turns them off.
+option(KANMLI_TESTS "Build the tests" ON)
+if(NOT KANMLI_TESTS)
+  return()
+endif()
 enable_testing()
 find_package(Fcitx5ModuleTestFrontend REQUIRED)
 find_package(Fcitx5ModuleTestIM REQUIRED)

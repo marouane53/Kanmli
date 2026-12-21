@@ -33,6 +33,7 @@ namespace {
 AddonInstance *frontend;
 ICUUID uuid;
 InputContext *ic;
+Instance *instance;
 
 // Press and release the keys of `text`; returns whether the last key was used by the input method.
 bool type(const std::string &text) {
@@ -57,21 +58,26 @@ const CandidateList *candidates() { return ic->inputPanel().candidateList().get(
 
 std::string candidate(int i) { return candidates()->candidate(i).text().toString(); }
 
+int total() { return candidates()->toBulk()->totalSize(); }
+
+std::string candidateFromAll(int i) { return candidates()->toBulk()->candidateFromAll(i).text().toString(); }
+
 // Each test starts with nothing being typed.
 void settle() {
     press(Key(FcitxKey_Escape));
     CHECK(preedit().empty());
 }
 
-void run(Instance &instance) {
-    frontend = instance.addonManager().addon("testfrontend");
+void run(Instance &inst) {
+    instance = &inst;
+    frontend = instance->addonManager().addon("testfrontend");
     CHECK(frontend);
     uuid = frontend->call<ITestFrontend::createInputContext>("testapp");
-    ic = instance.inputContextManager().findByUUID(uuid);
+    ic = instance->inputContextManager().findByUUID(uuid);
     CHECK(ic);
     ic->setCapabilityFlags(CapabilityFlag::Preedit);   // like most apps: the preedit is in the text
     ic->focusIn();
-    CHECK(instance.currentInputMethod() == "kanmli");
+    CHECK(instance->currentInputMethod() == "kanmli");
 
     // The word list: slm is سلام. Space commits the word and a space.
     CHECK(type("slm"));
@@ -112,9 +118,33 @@ void run(Instance &instance) {
     type("salam");
     CHECK(candidates()->size() >= 2);
     std::string second = candidate(1);
+    std::string first;
     CHECK(press(Key(FcitxKey_Down)));
     frontend->call<ITestFrontend::pushCommitExpectation>(second + " ");
     press(Key(FcitxKey_space));
+
+    // Shift+Tab moves the highlight back.
+    type("salam");
+    first = candidate(0);
+    CHECK(press(Key(FcitxKey_Tab)));
+    CHECK(press(Key(FcitxKey_Tab, KeyState::Shift)));
+    frontend->call<ITestFrontend::pushCommitExpectation>(first + " ");
+    press(Key(FcitxKey_space));
+
+    // Past five choices, the next page is shown and Alt+1 takes its first word.
+    type("salam");
+    CHECK(total() > 5);
+    std::string sixth = candidateFromAll(5);
+    CHECK(press(Key(FcitxKey_Page_Down)));
+    CHECK(candidate(0) == sixth);
+    frontend->call<ITestFrontend::pushCommitExpectation>(sixth + " ");
+    CHECK(press(Key(FcitxKey_1, KeyState::Alt)));
+
+    // Alt+9 is not a choice: the word is kept and the app has the key.
+    type("slm");
+    frontend->call<ITestFrontend::pushCommitExpectation>("سلام");
+    CHECK(!press(Key(FcitxKey_9, KeyState::Alt)));
+    CHECK(preedit().empty());
 
     // Alt+2 picks the second candidate of the page.
     type("salam");
@@ -145,12 +175,30 @@ void run(Instance &instance) {
     // The learned words go to the user folder.
     const char *home = std::getenv("KANMLI_HOME");
     CHECK(home && std::filesystem::is_directory(std::string(home) + "/user"));
-    settle();
+
+    // Focus moves to another window while a word is open: Fcitx5 commits the Latin text as typed
+    // (once; the addon adds nothing), and the second window starts clean.
+    type("slm");
+    frontend->call<ITestFrontend::pushCommitExpectation>("slm");
+    ic->focusOut();
+    CHECK(preedit().empty());
+    ICUUID uuid2 = frontend->call<ITestFrontend::createInputContext>("testapp2");
+    InputContext *ic2 = instance->inputContextManager().findByUUID(uuid2);
+    CHECK(ic2);
+    ic2->setCapabilityFlags(CapabilityFlag::Preedit);
+    ic2->focusIn();
+    CHECK(!frontend->call<ITestFrontend::sendKeyEvent>(uuid2, Key(FcitxKey_comma), false));   // not Arabic: a new window
+    frontend->call<ITestFrontend::sendKeyEvent>(uuid2, Key(FcitxKey_comma), true);
+    frontend->call<ITestFrontend::destroyInputContext>(uuid2);
 }
 
 }  // namespace
 
 int main() {
+    // Learning changes the order of words, so each run starts with an empty user folder.
+    const char *home = std::getenv("KANMLI_HOME");
+    CHECK(home && *home);
+    std::filesystem::remove_all(home);
     // The addon and its config come from the build folder; the test frontend from Fcitx5.
     setupTestingEnvironment(KANMLI_BUILD_DIR, {"/usr/lib/fcitx5", "."}, {"testing", "/usr/share/fcitx5/testing"});
     char arg0[] = "addon_test";

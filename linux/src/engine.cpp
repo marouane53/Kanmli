@@ -37,6 +37,8 @@ bool isWordStart(char32_t c) {
 
 bool isLetterOrDigit(char32_t c) { return isWordStart(c) || c >= 0x250; }
 
+bool isControl(char32_t c) { return c < 0x20 || c == 0x7f; }
+
 }  // namespace
 
 KanmliEngine::KanmliEngine(Instance *instance, const Paths &paths)
@@ -46,24 +48,39 @@ KanmliEngine::KanmliEngine(Instance *instance, const Paths &paths)
     }
 }
 
-void KanmliEngine::activate(const InputMethodEntry &, InputContextEvent &) {
-    clear(nullptr);
+void KanmliEngine::forget() {
+    core_->reset();
     core_->clearContext();
+    clear(nullptr);
+    ic_ = nullptr;
+    lastArabic_ = false;
 }
 
+void KanmliEngine::activate(const InputMethodEntry &, InputContextEvent &) { forget(); }
+
 void KanmliEngine::deactivate(const InputMethodEntry &, InputContextEvent &event) {
-    // Keep the highlighted word, as the macOS input method does when the focus moves.
-    if (composing()) commit(event.inputContext(), KANMLI_ENTER);
-    core_->flush();
+    // Fcitx5 (or the app) has already committed the Latin text as typed when the focus moved, as it
+    // does for all input methods that use a preedit. Committing the Arabic word too would add it
+    // after the Latin text, so the word is dropped.
+    InputContext *ic = event.inputContext();
+    bool mine = ic == ic_;
+    forget();
+    if (mine) updateUI(ic);
 }
 
 void KanmliEngine::reset(const InputMethodEntry &, InputContextEvent &event) {
-    if (composing()) commit(event.inputContext(), KANMLI_ENTER);
+    // The app moved the caret or cleared the field: the word is not wanted there.
+    InputContext *ic = event.inputContext();
+    bool mine = ic == ic_;
+    if (mine) forget();
+    if (mine) updateUI(ic);
 }
 
 void KanmliEngine::keyEvent(const InputMethodEntry &, KeyEvent &event) {
     if (event.isRelease() || !core_->ok()) return;
     InputContext *ic = event.inputContext();
+    // A word started in another context is not this one's.
+    if (composing() && ic != ic_) forget();
     bool used = composing() ? handleComposing(ic, event.key()) : handleIdle(ic, event.key());
     if (used) event.filterAndAccept();
 }
@@ -73,7 +90,7 @@ bool KanmliEngine::handleIdle(InputContext *ic, const Key &key) {
     // Shortcuts (Ctrl+A, Alt+Tab ...) belong to the app.
     if (mods.testAny(KeyStates{KeyState::Alt, KeyState::Ctrl, KeyState::Super})) return false;
     char32_t c = Key::keySymToUnicode(key.sym());
-    if (c == 0 || key.sym() == FcitxKey_space) return false;
+    if (c == 0 || isControl(c) || key.sym() == FcitxKey_space) return false;
     if (isWordStart(c)) {
         CandidateList l = core_->push(c);
         if (l.accepted && !l.empty()) {
@@ -94,16 +111,15 @@ bool KanmliEngine::handleComposing(InputContext *ic, const Key &key) {
     KeyStates mods = key.states() & kModifiers;
     const KeySym sym = key.sym();
 
-    // Alt+1 ... Alt+5: choose a candidate of the page.
+    // Alt+1 ... Alt+5: choose a candidate of the page. Other Alt+digits are the app's.
     if (mods == KeyStates{KeyState::Alt} && sym >= FcitxKey_1 && sym <= FcitxKey_9) {
         int n = sym - FcitxKey_1;
         int first = selected_ / kPageSize * kPageSize;
         if (n < kPageSize && first + n < static_cast<int>(list_.choices())) {
             selected_ = first + n;
-            navigated_ = true;
             commit(ic, KANMLI_PICK);
+            return true;
         }
-        return true;
     }
     // Shortcuts: keep the word, then the app has the key.
     if (mods.testAny(KeyStates{KeyState::Alt, KeyState::Ctrl, KeyState::Super})) {
@@ -137,11 +153,9 @@ bool KanmliEngine::handleComposing(InputContext *ic, const Key &key) {
     case FcitxKey_Up:
         move(ic, -1);
         return true;
-    case FcitxKey_Tab:
-        move(ic, 1);
-        return true;
+    case FcitxKey_Tab:   // Fcitx5 gives Shift+Tab as Tab with Shift
     case FcitxKey_ISO_Left_Tab:
-        move(ic, -1);
+        move(ic, (sym == FcitxKey_ISO_Left_Tab || mods.test(KeyState::Shift)) ? -1 : 1);
         return true;
     case FcitxKey_Page_Down:
         move(ic, kPageSize);
@@ -161,9 +175,13 @@ bool KanmliEngine::handleComposing(InputContext *ic, const Key &key) {
     }
 
     char32_t c = Key::keySymToUnicode(sym);
-    if (c == 0) return false;   // Shift, Caps Lock and the like
+    if (key.isModifier()) return false;   // Shift, Caps Lock and the like
+    if (c == 0 || isControl(c)) {         // F1, Insert ...: keep the word, the app has the key
+        commit(ic, KANMLI_ENTER);
+        return false;
+    }
     CandidateList l = core_->push(c);
-    if (l.accepted) {
+    if (l.accepted && !l.empty()) {
         show(ic, l);
         return true;
     }
@@ -178,7 +196,8 @@ bool KanmliEngine::handleComposing(InputContext *ic, const Key &key) {
 
 CommitResult KanmliEngine::commit(InputContext *ic, unsigned how) {
     bool before = lastArabic_;
-    CommitResult r = core_->commit(selected_, how);
+    int index = selected_ < static_cast<int>(list_.choices()) ? list_.choiceIndex[static_cast<size_t>(selected_)] : 0;
+    CommitResult r = core_->commit(index, how);
     if (ic) ic->commitString(r.text + (r.space ? " " : ""));
     lastArabic_ = r.arabic || (r.kind == "Number" && before);
     clear(ic);
@@ -193,13 +212,14 @@ void KanmliEngine::pick(InputContext *ic, int index) {
 
 void KanmliEngine::show(InputContext *ic, const CandidateList &list) {
     list_ = list;
-    selected_ = 0;
-    navigated_ = false;
+    ic_ = ic;
+    selected_ = 0;   // `navigated_` stays: it is for the whole word, as in Composer.swift
     updateUI(ic);
 }
 
 void KanmliEngine::clear(InputContext *ic) {
     list_ = CandidateList{};
+    if (ic) ic_ = nullptr;
     selected_ = 0;
     navigated_ = false;
     if (ic) updateUI(ic);
@@ -222,6 +242,7 @@ void KanmliEngine::updateUI(InputContext *ic) {
     panel.reset();
     if (composing()) {
         Text preedit(list_.raw, TextFormatFlag::Underline);
+        preedit.setCursor(static_cast<int>(list_.raw.size()));
         if (ic->capabilityFlags().test(CapabilityFlag::Preedit)) {
             panel.setClientPreedit(preedit);
         } else {
@@ -234,8 +255,9 @@ void KanmliEngine::updateUI(InputContext *ic) {
             candidates->setLabels({"1.", "2.", "3.", "4.", "5."});
             candidates->setLayoutHint(CandidateLayoutHint::Vertical);
             for (size_t i = 0; i < list_.choices(); i++) {
-                candidates->append<Candidate>(this, static_cast<int>(i), list_.items[i].text);
+                candidates->append<Candidate>(this, static_cast<int>(i), list_.choice(i).text);
             }
+            candidates->setPage(selected_ / kPageSize);
             candidates->setGlobalCursorIndex(selected_);
             panel.setCandidateList(std::move(candidates));
         }
