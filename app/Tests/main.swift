@@ -585,6 +585,18 @@ do {   // forget one item, and everything
     e2.close()
 }
 
+do {   // typing ends here: the plain-Space votes still waiting are written (a killed process never closes)
+    let (t, e, dir) = learningTypist()
+    t.type("salam ")
+    let journal = dir.appendingPathComponent("journal.t3j")
+    let size = { ((try? FileManager.default.attributesOfItem(atPath: journal.path))?[.size] as? Int) ?? 0 }
+    e.flush()
+    check(size() == 0, "a plain-Space vote waits while a correction can still follow", "journal: \(size()) bytes")
+    t.composer.deactivate(client: t.client)
+    e.flush()
+    check(size() == 128, "leaving the text field writes the waiting plain-Space vote", "journal: \(size()) bytes")
+}
+
 // MARK: - A learned correction survives a restart of the process
 
 do {

@@ -322,6 +322,25 @@ fn space_on_the_top_word_is_a_weak_vote_written_after_the_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// When typing ends in a text field no correction can follow, so the votes still waiting are
+/// written then. A process that is killed never closes its session.
+#[test]
+fn weak_votes_are_written_when_typing_ends() {
+    let dir = tempdir("settle");
+    let Some(h) = open(Some(&dir)) else { return };
+    let top = top_for(&h, "salam");
+    type_word(&h, "salam");
+    unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) };
+    unsafe { kanmli_settle(h.0) };
+    assert!(unsafe { kanmli_flush(h.0, 2000) });
+    assert_eq!(journal_kinds(&dir), vec![(7, "salam".to_string(), top)], "written before any close");
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!((field(&sc, "committed"), field(&sc, "kept")), ("1", "1"), "{sc}");
+    unsafe { kanmli_settle(std::ptr::null_mut()) };
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_explicit_pick_of_the_top_word_is_a_full_choice() {
     let dir = tempdir("pick0");

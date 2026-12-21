@@ -306,6 +306,9 @@ final class Engine {
         _ = key.withCString { k in word.withCString { w in kanmli_cancel_weak(kn, k, w) } }
     }
 
+    /// Typing ended in the text field: the plain-Space votes still waiting for a correction are written.
+    func settle() { if let kn { kanmli_settle(kn) } }
+
     /// Letters for 1–2 Latin characters typed inside an Arabic word (pos 0 start, 1 middle, 2 end).
     func letters(_ latin: String, pos: Int) -> [String] {
         guard let kn else { return [] }
