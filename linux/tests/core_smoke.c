@@ -5,14 +5,14 @@
 
 #include "kanmli.h"
 
-// Type `latin`, then commit the top candidate with Space. Returns 1 if the result is `want`.
+// Type `latin` (ASCII only), then commit the top candidate with Space. Returns 1 if the result is `want`.
 static int check(Kanmli *kn, const char *latin, const char *want) {
     for (const char *p = latin; *p; p++) kanmli_push(kn, (unsigned char)*p);
     const char *json = kanmli_commit(kn, 0, KANMLI_SPACE);
     char expected[128];
-    snprintf(expected, sizeof expected, "{\"t\":\"%s\",", want);
-    int ok = strncmp(json, expected, strlen(expected)) == 0;
-    printf("%s %s -> %s\n", ok ? "ok  " : "FAIL", latin, ok ? want : json);
+    int n = snprintf(expected, sizeof expected, "{\"t\":\"%s\",", want);
+    int ok = json && n > 0 && (size_t)n < sizeof expected && strncmp(json, expected, (size_t)n) == 0;
+    printf("%s %s -> %s\n", ok ? "ok  " : "FAIL", latin, json ? json : "(null)");
     kanmli_clear_context(kn);
     return ok;
 }
@@ -34,6 +34,7 @@ int main(int argc, char **argv) {
         kanmli_close(kn);
         return 1;
     }
+    kanmli_set_dialect(kn, KANMLI_DARIJA);
     int ok = 1;
     ok &= check(kn, "slm", "سلام");
     ok &= check(kn, "labas", "لاباس");
