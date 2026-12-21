@@ -127,6 +127,9 @@ pub struct Kanmli {
     bundled_base: Option<PathBuf>,
     /// Words typed and first suggestions kept, per day (numbers only).
     score: score::Score,
+    /// What the last commit added to the score (its Latin, the day, the counts): taken back if that
+    /// word is reopened, so that a word chosen again counts once.
+    scored: Option<(String, i64, Vec<usize>)>,
     /// The default word list, and the layer built from it for `words_dialect`.
     words: words::Words,
     words_dialect: Option<Dialect>,
@@ -261,13 +264,19 @@ impl Kanmli {
             }
         }
         let arabic = is_arabic(&c.text);
+        self.scored = None;
         if self.learning && c.learnable && arabic && !c.key.is_empty() {
-            self.score.add(score::COMMITTED);
+            let mut counts = vec![score::COMMITTED];
             if c.rank > 0 {
-                self.score.add(score::PICKED);
+                counts.push(score::PICKED);
             } else if !weak {
-                self.score.add(score::KEPT);
+                counts.push(score::KEPT);
             }
+            let day = self.score.today();
+            for &what in &counts {
+                self.score.add_on(day, what);
+            }
+            self.scored = Some((latin.clone(), day, counts));
         }
         self.write_settled(false);
         if arabic {
@@ -447,6 +456,12 @@ impl Kanmli {
     }
 
     fn reopen(&mut self, latin: &str, rank: usize) -> String {
+        // The last word is open again: it is counted when it is committed again.
+        if let Some((_, day, counts)) = self.scored.take().filter(|(l, ..)| l == latin) {
+            for what in counts {
+                self.score.take_back_on(day, what);
+            }
+        }
         let user = scorer(&self.store, &self.words_layer);
         self.session.restore(latin, user);
         self.accepted = true;
@@ -918,6 +933,7 @@ impl Kanmli {
             base_source: BaseSource::None,
             bundled_base: None,
             score: score::Score::new(None),
+            scored: None,
             words: words::Words::default(),
             words_dialect: None,
             words_layer: None,
@@ -1037,6 +1053,7 @@ pub unsafe extern "C" fn kanmli_open(model_path: *const c_char, user_dir: *const
             base_source: BaseSource::None,
             bundled_base: None,
             score: score::Score::new(None),
+            scored: None,
             words: words::Words::default(),
             words_dialect: None,
             words_layer: None,

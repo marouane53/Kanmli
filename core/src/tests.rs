@@ -700,6 +700,42 @@ fn the_score_counts_words_and_first_choices_only() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Backspace right after a word opens it again. Chosen again, it is still one word typed: it used to
+/// count twice, which lowered "First choice right".
+#[test]
+fn a_word_reopened_and_chosen_again_counts_once() {
+    let (root, dir) = nested("score-reopen");
+    let Some(h) = open(Some(&dir)) else { return };
+    let score = |h: &H| {
+        let sc = s(unsafe { kanmli_score(h.0, 7) });
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected"))
+    };
+    type_word(&h, "salam");
+    let c = s(unsafe { kanmli_commit(h.0, 0, KANMLI_PICK) }); // the first suggestion, picked
+    assert_eq!(score(&h), (1, 1, 0, 0));
+    assert!(unsafe { kanmli_flush(h.0, 2000) }); // the count is in the file already
+    let latin = cs(field(&c, "latin"));
+    unsafe { kanmli_reopen(h.0, latin.as_ptr(), 0) };
+    assert_eq!(score(&h), (0, 0, 0, 0), "an open word is not a typed word yet");
+    unsafe { kanmli_commit(h.0, 1, KANMLI_SPACE) }; // another suggestion this time
+    assert_eq!(score(&h), (1, 0, 1, 0));
+    // A plain Space, reopened and kept: one word, kept once its vote settles.
+    type_word(&h, "daba");
+    let c = s(unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) });
+    let (key, word, latin) = (cs(field(&c, "key")), cs(field(&c, "t")), cs(field(&c, "latin")));
+    unsafe { kanmli_reopen(h.0, latin.as_ptr(), 0) };
+    assert!(unsafe { kanmli_cancel_weak(h.0, key.as_ptr(), word.as_ptr()) }); // as the input method does
+    unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) };
+    // Reopening another spelling than the last word's takes nothing back.
+    unsafe { kanmli_reopen(h.0, cs("bghit").as_ptr(), 0) };
+    unsafe { kanmli_reset(h.0) };
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    assert_eq!(score(&h), (2, 1, 1, 0));
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // Dialects and the default word list (Kanmli 0.4)
 
 #[test]
