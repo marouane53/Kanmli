@@ -2,6 +2,7 @@
 // true and false. It is not a general parser. Bad input gives an empty value, never a crash.
 #pragma once
 
+#include <charconv>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -158,15 +159,15 @@ private:
             v.type = Json::Bool;
         } else if (word("null")) {
         } else {
-            char *end = nullptr;
-            std::string rest(s_.substr(i_, 32));
-            v.number = std::strtod(rest.c_str(), &end);
-            if (end == rest.c_str()) {
+            // from_chars ignores the locale; strtod would read "0," as a number in a comma locale.
+            const char *b = s_.data() + i_;
+            auto r = std::from_chars(b, s_.data() + s_.size(), v.number);
+            if (r.ec != std::errc()) {
                 ok_ = false;
                 return v;
             }
             v.type = Json::Number;
-            i_ += static_cast<size_t>(end - rest.c_str());
+            i_ += static_cast<size_t>(r.ptr - b);
         }
         return v;
     }

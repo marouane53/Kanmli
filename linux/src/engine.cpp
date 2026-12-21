@@ -32,7 +32,7 @@ private:
 
 // A letter below U+0250 or a digit starts a word.
 bool isWordStart(char32_t c) {
-    return (c < 0x250 && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0xC0)) || (c >= '0' && c <= '9');
+    return (c < 0x250 && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= 0xC0 && c != 0xD7 && c != 0xF7))) || (c >= '0' && c <= '9');
 }
 
 bool isLetterOrDigit(char32_t c) { return isWordStart(c) || c >= 0x250; }
@@ -72,7 +72,8 @@ void KanmliEngine::reset(const InputMethodEntry &, InputContextEvent &event) {
     // The app moved the caret or cleared the field: the word is not wanted there.
     InputContext *ic = event.inputContext();
     bool mine = ic == ic_;
-    if (mine) forget();
+    // Also when idle: the Arabic-punctuation state and the core context belong to the old caret place.
+    forget();
     if (mine) updateUI(ic);
 }
 
@@ -111,10 +112,17 @@ bool KanmliEngine::handleComposing(InputContext *ic, const Key &key) {
     KeyStates mods = key.states() & kModifiers;
     const KeySym sym = key.sym();
 
+    // A modifier press alone is never a shortcut.
+    if (key.isModifier()) return false;
+
     // Alt+1 ... Alt+5: choose a candidate of the page. Other Alt+digits are the app's.
     if (mods == KeyStates{KeyState::Alt} && sym >= FcitxKey_1 && sym <= FcitxKey_9) {
         int n = sym - FcitxKey_1;
-        int first = selected_ / kPageSize * kPageSize;
+        int page = selected_ / kPageSize;
+        // The user may have turned the page with the mouse.
+        if (auto *pageable = dynamic_cast<PageableCandidateList *>(ic->inputPanel().candidateList().get()))
+            page = pageable->currentPage();
+        int first = page * kPageSize;
         if (n < kPageSize && first + n < static_cast<int>(list_.choices())) {
             selected_ = first + n;
             commit(ic, KANMLI_PICK);
@@ -175,7 +183,6 @@ bool KanmliEngine::handleComposing(InputContext *ic, const Key &key) {
     }
 
     char32_t c = Key::keySymToUnicode(sym);
-    if (key.isModifier()) return false;   // Shift, Caps Lock and the like
     if (c == 0 || isControl(c)) {         // F1, Insert ...: keep the word, the app has the key
         commit(ic, KANMLI_ENTER);
         return false;

@@ -1,5 +1,6 @@
 // Types keys into the Kanmli addon through the Fcitx5 test frontend and checks what it commits.
 // Needs the model: build/testdata links to models/type3arabi.dat (scripts/fetch-model.sh).
+#include <clocale>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -176,6 +177,20 @@ void run(Instance &inst) {
     const char *home = std::getenv("KANMLI_HOME");
     CHECK(home && std::filesystem::is_directory(std::string(home) + "/user"));
 
+    // A modifier pressed after Ctrl keeps the word open.
+    type("slm");
+    CHECK(!press(Key(FcitxKey_Shift_L, KeyState::Ctrl)));
+    CHECK(!preedit().empty());
+    frontend->call<ITestFrontend::pushCommitExpectation>("\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85 ");
+    press(Key(FcitxKey_space));
+
+    // A reset while idle forgets the last Arabic word: "," stays a plain comma.
+    type("slm");
+    frontend->call<ITestFrontend::pushCommitExpectation>("\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85 ");
+    press(Key(FcitxKey_space));
+    ic->reset();
+    CHECK(!press(Key(FcitxKey_comma)));
+
     // Focus moves to another window while a word is open: Fcitx5 commits the Latin text as typed
     // (once; the addon adds nothing), and the second window starts clean.
     type("slm");
@@ -199,6 +214,8 @@ int main() {
     const char *home = std::getenv("KANMLI_HOME");
     CHECK(home && *home);
     std::filesystem::remove_all(home);
+    // JSON numbers must not depend on the locale (a comma-decimal locale, when installed).
+    for (const char *l : {"de_DE.UTF-8", "fr_FR.UTF-8"}) std::setlocale(LC_NUMERIC, l);
     // The addon and its config come from the build folder; the test frontend from Fcitx5.
     setupTestingEnvironment(KANMLI_BUILD_DIR, {"/usr/lib/fcitx5", "."}, {"testing", "/usr/share/fcitx5/testing"});
     char arg0[] = "addon_test";

@@ -1,5 +1,5 @@
 # Kanmli for Fcitx5. Build: cmake -S linux -B build/linux && cmake --build build/linux
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.19)
 project(kanmli-fcitx5 VERSION 0.4.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
