@@ -200,11 +200,11 @@ scripts/install.sh
   `INSTALL.txt`, the licences). With a profile file, it builds a copy with that profile as its base.
 
 **The default word list.** `data/default-words.tsv`, one row per spelling, four columns separated by tabs:
-the Latin as typed, the Arabic (letters and harakat; a two-word name may have one space), `word` or
+the Latin as typed, the Arabic (letters and harakat; up to three words, with single spaces), `word` or
 `name`, and the dialects it applies to (`MAG` for Darija, `MSA`, `EGY`, `LEV`, `GLF`, `IRQ`, several
 separated by commas, or `all`). `scripts/build.sh` checks it and stops at a problem, with its line: a
 column missing, a character that is not Arabic, or two rows that give different words for the same
-spelling and dialect. In this version the list is empty. A listed word is matched on the whole typed
+spelling and dialect. A listed word is matched on the whole typed
 spelling only: it is not found behind a prefix typed in the same word (`w`, `b`, `l`, `f`, the article).
 
 ## Licences and credits
