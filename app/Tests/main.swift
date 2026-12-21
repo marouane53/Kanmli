@@ -339,6 +339,20 @@ do {   // punctuation and numbers
     t = fresh(KeyLayout.frenchPC)   // dead key then a vowel starts a word with ê folded to e
     t.key(33); t.key(14)
     check(t.composer.list.raw == "ê", "AZERTY dead key ^ + e starts a word", "raw=\(t.composer.list.raw)")
+
+    // Keys that type no character go to the app when no word is being typed; only a dead key is kept.
+    for layoutID in [KeyLayout.frenchPC, KeyLayout.us] {
+        let L = layoutID == KeyLayout.frenchPC ? "AZERTY" : "US"
+        t = fresh(layoutID)
+        let keys: [(String, UInt16)] = [("F1", 122), ("F2", 120), ("F5", 96), ("F12", 111), ("Help", 114), ("Clear", 71)]
+        for (name, code) in keys {
+            check(!t.composer.handle(KeyPress(keyCode: code), client: t.client),
+                  "\(L): \(name) with no word being typed goes to the app")
+        }
+        check(t.client.string.isEmpty && !t.composer.composing, "\(L): and nothing is typed for them")
+    }
+    t = fresh(KeyLayout.frenchPC)
+    check(t.composer.handle(KeyPress(keyCode: 33), client: t.client), "AZERTY: the dead key ^ alone is kept for the next key")
 }
 
 do {   // dialects and ⌃⇧D

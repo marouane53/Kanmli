@@ -748,7 +748,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
  use std::fs::{File, OpenOptions};
  use std::io::{Read, Seek, SeekFrom, Write};
  use std::path::{Path, PathBuf};
-@@ -45,6 +48,13 @@
+@@ -45,8 +48,28 @@
      own: Arc<Mutex<Vec<u64>>>,
      /// (length, mtime) of the snapshot last loaded: a change means another process compacted.
      snapshot_stamp: Mutex<Option<(u64, SystemTime)>>,
@@ -759,10 +759,25 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
 +    base: RwLock<Option<Arc<MemoryUser>>>,
 +    /// Kanmli: the default word list under the base (`user::Layered`). In memory only, like the base.
 +    defaults: RwLock<Option<Arc<MemoryUser>>>,
++    /// Kanmli: records handed to the writer thread, and records it is done with (appended, or given
++    /// up on). The difference is what has not reached the disk yet (`pending`).
++    queued: AtomicU64,
++    finished: Arc<AtomicU64>,
  }
  
++/// Kanmli: counts a record as finished when the writer thread is done with it, written or not.
++struct Finished<'a>(&'a AtomicU64);
++
++impl Drop for Finished<'_> {
++    fn drop(&mut self) {
++        self.0.fetch_add(1, Ordering::AcqRel);
++    }
++}
++
  fn current_timestamp() -> u32 {
-@@ -60,19 +70,37 @@
+     SystemTime::now()
+         .duration_since(UNIX_EPOCH)
+@@ -60,19 +83,37 @@
  }
  
  /// Apply whole records from `bytes` (a torn trailing record is ignored, bad CRCs skipped).
@@ -807,7 +822,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
              if let (Some(l), Some(a)) = (rec.latin_str(), rec.arabic_str()) {
                  user.record(l, a, 0, false, None);
              }
-@@ -82,6 +110,16 @@
+@@ -82,6 +123,16 @@
                  user.record_negative(l, a);
              }
          }
@@ -824,7 +839,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
          KIND_WIPE => *user = MemoryUser::new(),
          _ => {}
      }
-@@ -89,7 +127,12 @@
+@@ -89,7 +140,12 @@
  
  /// The model from the snapshot plus the journal records it does not contain yet, and the journal
  /// offset reached (docs/03 §9.4; the replay rule is explained at `user::SnapshotMark`).
@@ -837,7 +852,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
      let journal = std::fs::read(dir.join(JOURNAL)).unwrap_or_default();
      let aligned = journal.len() / RECORD_SIZE * RECORD_SIZE;
      let (mut user, start) = match std::fs::read(dir.join(SNAPSHOT))
-@@ -110,7 +153,7 @@
+@@ -110,7 +166,7 @@
          }
          None => (MemoryUser::new(), 0),
      };
@@ -846,7 +861,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
      (user, aligned as u64)
  }
  
-@@ -172,12 +215,16 @@
+@@ -172,12 +228,16 @@
  /// where the old journal ended; readers then replay correctly whether or not the journal has been
  /// truncated yet.
  pub fn compact(dir: &Path) -> std::io::Result<bool> {
@@ -864,7 +879,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
      user.evict(MAX_KEYS);
      let mark = SnapshotMark {
          consumed: aligned as u64,
-@@ -196,11 +243,17 @@
+@@ -196,25 +256,34 @@
      /// Open user store at `dir`. If `read_only` is true (e.g. AppContainer or private mode),
      /// no writes or writer thread are initiated.
      pub fn open(dir: &Path, read_only: bool) -> std::io::Result<Self> {
@@ -883,7 +898,24 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
          let model = Arc::new(RwLock::new(user));
          let last_journal_offset = Arc::new(AtomicU64::new(last_offset));
          let own: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
-@@ -231,7 +284,7 @@
++        let finished = Arc::new(AtomicU64::new(0));
+ 
+         // Background writer thread if writable (R4: the store itself is opened lazily).
+         let tx = if !read_only {
+             let (sender, receiver) = channel::<JournalRecord>();
+             let dir2 = dir.to_path_buf();
+             let own2 = Arc::clone(&own);
++            let finished2 = Arc::clone(&finished);
+             std::thread::Builder::new()
+                 .name("t3a-user-writer".into())
+                 .spawn(move || {
+                     let j_path = dir2.join(JOURNAL);
+                     while let Ok(rec) = receiver.recv() {
++                        let _finished = Finished(&finished2);
+                         wait_for_compaction(&dir2);
+                         let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&j_path)
+                         else {
+@@ -231,7 +300,7 @@
                              }
                              if end > COMPACT_AT_BYTES {
                                  drop(f);
@@ -892,17 +924,19 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
                              }
                          }
                      }
-@@ -250,6 +303,9 @@
+@@ -250,6 +319,11 @@
              last_journal_offset,
              own,
              snapshot_stamp: Mutex::new(stamp),
 +            legacy_weak,
 +            base: RwLock::new(None),
 +            defaults: RwLock::new(None),
++            queued: AtomicU64::new(0),
++            finished,
          })
      }
  
-@@ -271,7 +327,7 @@
+@@ -271,7 +345,7 @@
          let snapshot_changed = self.snapshot_stamp.lock().is_ok_and(|s| *s != stamp);
  
          if snapshot_changed || current_len < prev_offset {
@@ -911,7 +945,25 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
              if let Ok(mut m) = self.model.write() {
                  *m = user;
              }
-@@ -365,7 +421,7 @@
+@@ -336,7 +410,7 @@
+                 JournalRecord::new(KIND_CHOOSE, ts, key, &crate::arabic::strip_marks(word))
+             });
+             if let Some(rec) = rec {
+-                let _ = tx.send(rec);
++                self.enqueue(tx, rec);
+             }
+             if rank > 0 && navigated {
+                 if let Some(t) = top {
+@@ -347,7 +421,7 @@
+                             key,
+                             &crate::arabic::strip_marks(t),
+                         ) {
+-                            let _ = tx.send(rec);
++                            self.enqueue(tx, rec);
+                         }
+                     }
+                 }
+@@ -365,7 +439,7 @@
              Err(e) => return Err(e),
          };
          let records = if self.dir.join(SNAPSHOT).exists() {
@@ -920,7 +972,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
                  .0
                  .to_records(current_timestamp(), EXPORT_MAX_REPEAT)
          } else {
-@@ -393,15 +449,14 @@
+@@ -393,24 +467,129 @@
          }
          let mut n = 0;
          for rec in &file.records {
@@ -940,8 +992,11 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
 +                apply(rec, &mut user);
              }
              if let Some(ref tx) = self.tx {
-                 let _ = tx.send(*rec);
-@@ -411,6 +466,95 @@
+-                let _ = tx.send(*rec);
++                self.enqueue(tx, *rec);
+             }
+             n += 1;
+         }
          Ok(n)
      }
  
@@ -952,9 +1007,26 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
 +                JournalRecord::new(kind, ts, key, &crate::arabic::strip_marks(word))
 +            });
 +            if let Some(rec) = rec {
-+                let _ = tx.send(rec);
++                self.enqueue(tx, rec);
 +            }
 +        }
++    }
++
++    /// Kanmli: hand a record to the writer thread and count it (`pending`).
++    fn enqueue(&self, tx: &Sender<JournalRecord>, rec: JournalRecord) {
++        self.queued.fetch_add(1, Ordering::AcqRel);
++        if tx.send(rec).is_err() {
++            self.queued.fetch_sub(1, Ordering::AcqRel); // the writer thread is gone
++        }
++    }
++
++    /// Kanmli: records handed to the writer thread that it is not done with yet. 0 means that
++    /// everything recorded here is in the journal (or in the snapshot, after a compaction). A record
++    /// that could not be built (a key or word too long for it) or written is not waited for.
++    pub fn pending(&self) -> u64 {
++        self.queued
++            .load(Ordering::Acquire)
++            .saturating_sub(self.finished.load(Ordering::Acquire))
 +    }
 +
 +    /// Kanmli: a weak vote (plain Space on the top candidate). Returns the records sent (0 or 1).
@@ -1037,7 +1109,14 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
      /// Wipe all user learning.
      pub fn wipe(&self) {
          if let Ok(mut user) = self.model.write() {
-@@ -425,13 +569,57 @@
+@@ -419,19 +598,63 @@
+         if let Some(ref tx) = self.tx {
+             let ts = current_timestamp();
+             if let Some(rec) = JournalRecord::new(KIND_WIPE, ts, "", "") {
+-                let _ = tx.send(rec);
++                self.enqueue(tx, rec);
+             }
+         }
      }
  }
  
@@ -1097,7 +1176,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
      }
  }
  
-@@ -595,6 +783,46 @@
+@@ -595,6 +818,46 @@
                  assert_eq!(u.usr(k, "كلمة"), expected.usr(k, "كلمة"), "{k}");
              }
          }

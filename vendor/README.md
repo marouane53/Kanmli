@@ -77,7 +77,10 @@ still pass (`cargo test -p t3a-engine -p t3a-data` in `type3arabi-1.1.5`: 94 pas
      a CHOOSE record followed by the NEGATIVE of the same key in the same second was an explicit pick;
      any other CHOOSE was a plain Space and becomes a weak vote. Upstream's `open` keeps the old meaning,
      so upstream's tests are unchanged in substance (one test now also accepts CONFIRM records);
-   - export and import carry the new kinds (`journal::is_learning_kind`).
+   - export and import carry the new kinds (`journal::is_learning_kind`);
+   - `UserStore::pending()`: the records handed to the writer thread that it is not done with yet.
+     `kanmli_flush` waits for 0. The journal's length cannot tell: a compaction cuts the journal, and a
+     record too long for it (a key over 32 bytes) is never written.
 5. **Aligner and spelling habits** (`align.rs`, new; `shortcuts.rs` carries `Habits`; `oov.rs` /
    `search.rs` blend them into the rule scores). `align` reads a Latin word as a given Arabic word
    through the engine's rules; `disagreements` keeps the spans where the user's word differs from the

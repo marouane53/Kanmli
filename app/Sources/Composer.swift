@@ -284,7 +284,9 @@ final class Composer {
         default:
             break
         }
-        guard let s = character(for: k) else { return layout != nil }   // dead key pending: swallow it
+        // No character: a dead key waiting for its next key is kept; a key that types nothing
+        // (F1…, Help, Clear) goes to the app.
+        guard let s = character(for: k) else { return layout?.hasPendingDeadKey ?? false }
         if s.count == 1, let c = s.first, !k.option, isWordStart(c) {
             let touching = touchingArabic(client: client)
             let l = engine.push(c)

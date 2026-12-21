@@ -55,6 +55,19 @@ pub struct UserStore {
     base: RwLock<Option<Arc<MemoryUser>>>,
     /// Kanmli: the default word list under the base (`user::Layered`). In memory only, like the base.
     defaults: RwLock<Option<Arc<MemoryUser>>>,
+    /// Kanmli: records handed to the writer thread, and records it is done with (appended, or given
+    /// up on). The difference is what has not reached the disk yet (`pending`).
+    queued: AtomicU64,
+    finished: Arc<AtomicU64>,
+}
+
+/// Kanmli: counts a record as finished when the writer thread is done with it, written or not.
+struct Finished<'a>(&'a AtomicU64);
+
+impl Drop for Finished<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 fn current_timestamp() -> u32 {
@@ -257,17 +270,20 @@ impl UserStore {
         let model = Arc::new(RwLock::new(user));
         let last_journal_offset = Arc::new(AtomicU64::new(last_offset));
         let own: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let finished = Arc::new(AtomicU64::new(0));
 
         // Background writer thread if writable (R4: the store itself is opened lazily).
         let tx = if !read_only {
             let (sender, receiver) = channel::<JournalRecord>();
             let dir2 = dir.to_path_buf();
             let own2 = Arc::clone(&own);
+            let finished2 = Arc::clone(&finished);
             std::thread::Builder::new()
                 .name("t3a-user-writer".into())
                 .spawn(move || {
                     let j_path = dir2.join(JOURNAL);
                     while let Ok(rec) = receiver.recv() {
+                        let _finished = Finished(&finished2);
                         wait_for_compaction(&dir2);
                         let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&j_path)
                         else {
@@ -306,6 +322,8 @@ impl UserStore {
             legacy_weak,
             base: RwLock::new(None),
             defaults: RwLock::new(None),
+            queued: AtomicU64::new(0),
+            finished,
         })
     }
 
@@ -392,7 +410,7 @@ impl UserStore {
                 JournalRecord::new(KIND_CHOOSE, ts, key, &crate::arabic::strip_marks(word))
             });
             if let Some(rec) = rec {
-                let _ = tx.send(rec);
+                self.enqueue(tx, rec);
             }
             if rank > 0 && navigated {
                 if let Some(t) = top {
@@ -403,7 +421,7 @@ impl UserStore {
                             key,
                             &crate::arabic::strip_marks(t),
                         ) {
-                            let _ = tx.send(rec);
+                            self.enqueue(tx, rec);
                         }
                     }
                 }
@@ -459,7 +477,7 @@ impl UserStore {
                 apply(rec, &mut user);
             }
             if let Some(ref tx) = self.tx {
-                let _ = tx.send(*rec);
+                self.enqueue(tx, *rec);
             }
             n += 1;
         }
@@ -473,9 +491,26 @@ impl UserStore {
                 JournalRecord::new(kind, ts, key, &crate::arabic::strip_marks(word))
             });
             if let Some(rec) = rec {
-                let _ = tx.send(rec);
+                self.enqueue(tx, rec);
             }
         }
+    }
+
+    /// Kanmli: hand a record to the writer thread and count it (`pending`).
+    fn enqueue(&self, tx: &Sender<JournalRecord>, rec: JournalRecord) {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        if tx.send(rec).is_err() {
+            self.queued.fetch_sub(1, Ordering::AcqRel); // the writer thread is gone
+        }
+    }
+
+    /// Kanmli: records handed to the writer thread that it is not done with yet. 0 means that
+    /// everything recorded here is in the journal (or in the snapshot, after a compaction). A record
+    /// that could not be built (a key or word too long for it) or written is not waited for.
+    pub fn pending(&self) -> u64 {
+        self.queued
+            .load(Ordering::Acquire)
+            .saturating_sub(self.finished.load(Ordering::Acquire))
     }
 
     /// Kanmli: a weak vote (plain Space on the top candidate). Returns the records sent (0 or 1).
@@ -563,7 +598,7 @@ impl UserStore {
         if let Some(ref tx) = self.tx {
             let ts = current_timestamp();
             if let Some(rec) = JournalRecord::new(KIND_WIPE, ts, "", "") {
-                let _ = tx.send(rec);
+                self.enqueue(tx, rec);
             }
         }
     }
