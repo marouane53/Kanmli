@@ -32,6 +32,7 @@ bool kanmli_export(Kanmli *kn, const char *path);
 int32_t kanmli_import(Kanmli *kn, const char *path);
 bool kanmli_correct(Kanmli *kn, const char *key, const char *wrong, const char *fin);
 bool kanmli_cancel_weak(Kanmli *kn, const char *key, const char *word);
+void kanmli_settle(Kanmli *kn);
 const char *kanmli_letters(Kanmli *kn, const char *latin, uint32_t pos);
 const char *kanmli_recent(Kanmli *kn, uint32_t n);
 void kanmli_forget_item(Kanmli *kn, const char *latin, const char *word);

@@ -1380,6 +1380,19 @@ pub unsafe extern "C" fn kanmli_cancel_weak(kn: *mut Kanmli, key: *const c_char,
     guard(false, || kn.learner.cancel(&k, &w))
 }
 
+/// Typing ended in this text field (the input method was deactivated there): no correction can
+/// follow, so the weak votes still inside their correction window are written now. Without this
+/// they wait in memory for a later commit or `kanmli_close`, and are lost if the process is killed.
+///
+/// # Safety
+/// `kn` is NULL or a live pointer from `kanmli_open`.
+#[no_mangle]
+pub unsafe extern "C" fn kanmli_settle(kn: *mut Kanmli) {
+    if let Some(kn) = unsafe { handle(kn) } {
+        guard((), || kn.write_settled(true));
+    }
+}
+
 /// Letters to offer for `latin` (1–2 characters) typed inside an Arabic word. `pos`: 0 the word
 /// continues after the caret only, 1 on both sides, 2 before the caret only. JSON `{"raw","items"}`.
 ///
