@@ -15,7 +15,8 @@
 //! hello	-	latin	1
 //! ```
 //!
-//! Columns: Latin spelling, Arabic word (`-` for `latin`), how it was learned, strength 1–3.
+//! Columns: Latin spelling, Arabic word (`-` for `latin`; a name or set phrase of up to three words
+//! has single spaces between them), how it was learned, strength 1–3.
 
 use std::collections::BTreeMap;
 use t3a_engine::arabic::strip_marks;
@@ -104,11 +105,10 @@ fn is_valid_key(k: &str) -> bool {
         && !k.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// One Arabic word, or a name or set phrase of up to three words with single spaces between them,
+/// as in the default word list (`words::is_arabic_text`): a pick of a listed word goes into a profile.
 fn is_valid_word(w: &str) -> bool {
-    !w.is_empty()
-        && w.len() <= MAX_WORD_BYTES
-        && crate::learn::is_arabic_word(w)
-        && !w.chars().any(|c| c.is_whitespace() || c.is_control())
+    w.len() <= MAX_WORD_BYTES && w.split(' ').count() <= 3 && w.split(' ').all(crate::learn::is_arabic_word)
 }
 
 /// Sort a spelling's entries into the documented order, keeping the order of choices.
@@ -483,6 +483,33 @@ mod tests {
         assert_eq!(u.sticky("9dim").as_deref(), Some("قديم"));
         assert_eq!(u.negative_count("9dim", "قدم"), 1);
         assert_eq!(u.sticky("hello").as_deref(), Some(RAW_LATIN));
+    }
+
+    /// A person may pick a word of the default list, and a base may hold one: a profile takes every
+    /// word the list takes (the Moroccan ݣ, names and set phrases of up to three words).
+    #[test]
+    fn a_profile_takes_every_word_of_the_default_list() {
+        let (words, problems) = crate::words::Words::parse(include_str!("../../data/default-words.tsv"));
+        assert!(problems.is_empty() && !words.rows.is_empty(), "{problems:?}");
+        let mut text = format!("{HEADER}\t{VERSION}\n");
+        for r in &words.rows {
+            text.push_str(&format!("{}\t{}\tchosen\t1\n", r.key, r.arabic));
+        }
+        let (p, skipped) = Profile::parse(&text).unwrap();
+        let refused: Vec<&str> = words
+            .rows
+            .iter()
+            .filter(|r| !p.keys.get(&r.key).is_some_and(|l| l.iter().any(|e| e.word == r.arabic)))
+            .map(|r| r.latin.as_str())
+            .collect();
+        assert!(refused.is_empty() && skipped == 0, "refused: {refused:?}");
+        assert_eq!(Profile::parse(&p.write()).unwrap(), (p.clone(), 0), "and they are read back");
+        assert_eq!(p.to_memory_user().sticky("machaallah").as_deref(), Some("ما شاء الله"));
+        // Still refused: more than three words, two spaces, a space at an end, Latin, digits.
+        let bad = "a\tواحد جوج تلاتة ربعة\tchosen\t1\nb\tعبد  الله\tchosen\t1\nc\tعبد الله \tchosen\t1\n\
+                   d\tعبد allah\tchosen\t1\ne\tعبد 2\tchosen\t1\n";
+        let (q, skipped) = Profile::parse(&format!("{HEADER}\t{VERSION}\n{bad}")).unwrap();
+        assert_eq!((q.keys.len(), skipped), (1, 4), "{:?}", q.keys); // "c" is trimmed, like every field
     }
 
     #[test]
