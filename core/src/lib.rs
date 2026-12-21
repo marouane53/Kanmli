@@ -34,7 +34,6 @@ use std::sync::Arc;
 use t3a_engine::align::{align, disagreements, Habits};
 use t3a_engine::dialect::{argmax, fixed_profile, Dialect, DEFAULT_PRIOR};
 use t3a_engine::shortcuts::Shortcuts;
-use t3a_engine::journal::RECORD_SIZE;
 use t3a_engine::session::CandidateKind;
 use t3a_engine::user::MemoryUser;
 use t3a_engine::{
@@ -80,7 +79,6 @@ pub fn fixed_dialect(d: u32) -> Option<Dialect> {
     }
 }
 
-const JOURNAL: &str = "journal.t3j";
 /// The base profile in the user folder, and the marker left when a bundled base was removed.
 const BASE_FILE: &str = "base.kanmli";
 /// The base file's name before version 0.4 (still read; replaced when the base changes).
@@ -108,9 +106,6 @@ pub struct Kanmli {
     dialect: u32,
     /// The last two committed Arabic words (context for the bigram), nearest last.
     recent: Vec<String>,
-    /// Journal records this handle sent to the store's writer thread, and the journal length at open.
-    sent: u64,
-    journal_at_open: u64,
     accepted: bool,
     sel: usize,
     out: CString,
@@ -252,7 +247,7 @@ impl Kanmli {
                 let rejected = if c.rank > 0 { top.as_deref() } else { None };
                 self.learner.cancel(&c.key, &c.shown);
                 if let Some(store) = &self.store {
-                    self.sent += store.record_confirm(&c.key, &c.shown, rejected);
+                    store.record_confirm(&c.key, &c.shown, rejected);
                 }
                 self.learn_habit(&c.key, &c.shown, rejected);
             } else {
@@ -302,7 +297,7 @@ impl Kanmli {
         }
         if let Some(store) = &self.store {
             for p in settled {
-                self.sent += store.record_weak(&p.key, &p.word);
+                store.record_weak(&p.key, &p.word);
             }
         }
     }
@@ -377,7 +372,7 @@ impl Kanmli {
             return false;
         };
         self.learner.cancel(key, wrong);
-        self.sent += store.record_confirm(key, fin, Some(wrong));
+        store.record_confirm(key, fin, Some(wrong));
         self.learn_habit(key, fin, Some(wrong));
         self.score.add(score::CORRECTED);
         true
@@ -491,22 +486,18 @@ impl Kanmli {
         self.words.rows.len()
     }
 
-    /// Wait (at most `timeout`) until the store's writer thread has appended what this handle sent.
+    /// Wait (at most `timeout`) until the store's writer thread has appended everything handed to it.
+    /// The store counts the records itself: the journal's length cannot tell, because a compaction
+    /// cuts the journal and a record too long for it is never written.
     fn flush(&self, timeout: Duration) -> bool {
         let Some(store) = &self.store else {
             return true;
         };
-        let path = store.dir().join(JOURNAL);
-        let want = self.journal_at_open + self.sent * RECORD_SIZE as u64;
         let start = Instant::now();
-        let mut last = 0u64;
         loop {
-            let len = std::fs::metadata(&path).map_or(0, |m| m.len());
-            // A shorter journal means a compaction ran: everything before it is in the snapshot.
-            if len >= want || len < last {
+            if store.pending() == 0 {
                 return true;
             }
-            last = len;
             if start.elapsed() >= timeout {
                 return false;
             }
@@ -699,26 +690,24 @@ impl Kanmli {
             }
             self.write_base(&p)?;
         } else if let Some(store) = &self.store {
-            let mut sent = 0;
             for (k, list) in &p.keys {
                 for e in list.iter().filter(|e| matches!(e.how, How::Chosen | How::Latin)).rev() {
                     let w = if e.how == How::Latin { t3a_engine::user::RAW_LATIN } else { e.word.as_str() };
                     for _ in 0..e.strength {
-                        sent += store.record_confirm(k, w, None);
+                        store.record_confirm(k, w, None);
                     }
                 }
                 for e in list.iter().filter(|e| e.how == How::Often) {
                     for _ in 0..e.strength * profile::OFTEN_MIN {
-                        sent += store.record_weak(k, &e.word);
+                        store.record_weak(k, &e.word);
                     }
                 }
                 for e in list.iter().filter(|e| e.how == How::Rejected) {
                     for _ in 0..e.strength {
-                        sent += store.record_negative(k, &e.word);
+                        store.record_negative(k, &e.word);
                     }
                 }
             }
-            self.sent += sent;
             self.flush(Duration::from_millis(1000));
             self.rebuild_habits();
         }
@@ -906,8 +895,6 @@ impl Kanmli {
             learning: false,
             dialect: KANMLI_DARIJA,
             recent: Vec::new(),
-            sent: 0,
-            journal_at_open: 0,
             accepted: true,
             sel: 0,
             out: CString::default(),
@@ -1015,9 +1002,6 @@ pub unsafe extern "C" fn kanmli_open(model_path: *const c_char, user_dir: *const
         let store = dir
             .as_ref()
             .and_then(|d| UserStore::open_with(d, false, true).ok());
-        let journal_at_open = store.as_ref().map_or(0, |s| {
-            std::fs::metadata(s.dir().join(JOURNAL)).map_or(0, |m| m.len())
-        });
         let mut kn = Kanmli {
             engine,
             session: Session::new(engine, settings_for(KANMLI_DARIJA, &Habits::default())),
@@ -1025,8 +1009,6 @@ pub unsafe extern "C" fn kanmli_open(model_path: *const c_char, user_dir: *const
             learning: true,
             dialect: KANMLI_DARIJA,
             recent: Vec::new(),
-            sent: 0,
-            journal_at_open,
             accepted: true,
             sel: 0,
             out: CString::default(),
@@ -1250,7 +1232,6 @@ pub unsafe extern "C" fn kanmli_forget(kn: *mut Kanmli) {
         guard((), || {
             if let Some(store) = &kn.store {
                 store.wipe();
-                kn.sent += 1;
             }
             kn.recent.clear();
             kn.learner.pending.clear();
@@ -1316,7 +1297,6 @@ pub unsafe extern "C" fn kanmli_import(kn: *mut Kanmli, path: *const c_char) -> 
         };
         match store.import(&file, false) {
             Ok(n) => {
-                kn.sent += n as u64;
                 kn.rebuild_habits();
                 n as i32
             }
@@ -1406,7 +1386,7 @@ pub unsafe extern "C" fn kanmli_forget_item(kn: *mut Kanmli, latin: *const c_cha
         let w = if w.is_empty() { t3a_engine::user::RAW_LATIN.to_string() } else { w };
         kn.learner.cancel(&l, &w);
         if let Some(store) = &kn.store {
-            kn.sent += store.forget(&l, &w);
+            store.forget(&l, &w);
         }
         kn.rebuild_habits();
     })

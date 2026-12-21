@@ -451,6 +451,54 @@ fn letters_for_a_letter_typed_inside_a_word() {
     assert!(a.iter().all(|x| !x.is_empty() && x.chars().count() <= 2));
 }
 
+/// The journal is merged into the snapshot and cut once it passes 256 KB. A flush after that still
+/// sees that everything is on disk, at once (it used to wait out its whole timeout, on every call,
+/// until the process ended).
+#[test]
+fn flush_returns_at_once_after_the_journal_was_compacted() {
+    let dir = tempdir("flush-compact");
+    let Some(h) = open(Some(&dir)) else { return };
+    // 1100 corrections are 2200 records: more than the journal holds before it is compacted.
+    for i in 0..1100 {
+        let key = cs(&format!("w{i}"));
+        assert!(unsafe { kanmli_correct(h.0, key.as_ptr(), cs("برد").as_ptr(), cs("بارد").as_ptr()) });
+    }
+    assert!(unsafe { kanmli_flush(h.0, 5000) }, "everything sent reaches the disk");
+    let journal = std::fs::metadata(dir.join("journal.t3j")).map_or(0, |m| m.len());
+    assert!(
+        dir.join("snapshot.t3u").exists() && journal < 2200 * 128,
+        "the journal was compacted ({journal} bytes left)"
+    );
+    let start = Instant::now();
+    assert!(unsafe { kanmli_flush(h.0, 2000) }, "a flush with nothing new to write");
+    assert!(start.elapsed() < Duration::from_millis(200), "it took {:?}", start.elapsed());
+    // One more record after the compaction.
+    assert!(unsafe { kanmli_correct(h.0, cs("bared").as_ptr(), cs("برد").as_ptr(), cs("بارد").as_ptr()) });
+    assert!(unsafe { kanmli_flush(h.0, 2000) }, "a flush of one more record");
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    assert_eq!(top_for(&h, "bared"), "بارد", "what was learned around the compaction is all there");
+    assert_eq!(top_for(&h, "w7"), "بارد");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A spelling longer than a journal record holds (32 bytes) is not written. A flush does not wait
+/// for a record that was never sent.
+#[test]
+fn flush_does_not_wait_for_a_spelling_too_long_for_the_journal() {
+    let dir = tempdir("flush-long");
+    let Some(h) = open(Some(&dir)) else { return };
+    let j = type_word(&h, "abcdefghijklmnopqrstuvwxyzabcdefghijk");
+    assert!(field(&j, "key").len() > 32, "{j}");
+    unsafe { kanmli_commit(h.0, 0, KANMLI_RAW) }; // Esc: an explicit choice to keep the Latin
+    let start = Instant::now();
+    assert!(unsafe { kanmli_flush(h.0, 2000) });
+    assert!(start.elapsed() < Duration::from_millis(200), "it took {:?}", start.elapsed());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Writing profiles, the base layer and the score (Kanmli 0.3)
 
