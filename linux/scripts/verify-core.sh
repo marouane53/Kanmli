@@ -21,11 +21,11 @@ cargo rustc --release --locked --color never --target "$HOST" --lib -- --print n
   >"$BUILD/tests/cargo-rustc.log" 2>&1 || { cat "$BUILD/tests/cargo-rustc.log"; exit 1; }
 NATIVE="$(sed -n 's/.*native-static-libs: //p' "$BUILD/tests/cargo-rustc.log")"
 [ -n "$NATIVE" ] && [ -f "$LIB" ] || { cat "$BUILD/tests/cargo-rustc.log"; echo "FAIL: no archive or no native library list"; exit 1; }
-cargo build --release --locked --bins
-"$CARGO_TARGET_DIR/release/kanmli-profile" check-words "$ROOT/data/default-words.tsv"
+cargo build --release --locked --target "$HOST" --bins
+"$CARGO_TARGET_DIR/$HOST/release/kanmli-profile" check-words "$ROOT/data/default-words.tsv"
 
 echo "== Rust tests"
-cargo test --release --locked 2>&1 | tee "$BUILD/tests/cargo-test.log"
+cargo test --release --locked --target "$HOST" 2>&1 | tee "$BUILD/tests/cargo-test.log"
 # cargo test exits 0 even when it runs no tests: require at least one pass.
 grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$BUILD/tests/cargo-test.log" \
   || { echo "FAIL: no Rust test ran"; exit 1; }
