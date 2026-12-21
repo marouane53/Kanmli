@@ -34,6 +34,7 @@ private:
     void forget();
     void show(fcitx::InputContext *ic, const CandidateList &list);
     void clear(fcitx::InputContext *ic);
+    void syncPage(fcitx::InputContext *ic);
     void move(fcitx::InputContext *ic, int delta);
     void updateUI(fcitx::InputContext *ic);
 

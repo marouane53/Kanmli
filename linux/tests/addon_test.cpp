@@ -191,6 +191,31 @@ void run(Instance &inst) {
     ic->reset();
     CHECK(!press(Key(FcitxKey_comma)));
 
+    // The user turns the page with the mouse: Space then takes the first word of the shown page.
+    type("salam");
+    {
+        auto *pageable = dynamic_cast<PageableCandidateList *>(ic->inputPanel().candidateList().get());
+        CHECK(pageable && pageable->size() > 5);
+        pageable->setPage(1);
+        std::string shown = pageable->candidate(5).text().toString();
+        frontend->call<ITestFrontend::pushCommitExpectation>(shown + " ");
+        press(Key(FcitxKey_space));
+    }
+
+    // Lock keys and AltGr do not end the word.
+    type("slm");
+    CHECK(!press(Key(FcitxKey_Caps_Lock)));
+    CHECK(!preedit().empty());
+    frontend->call<ITestFrontend::pushCommitExpectation>("\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85 ");
+    press(Key(FcitxKey_space));
+
+    // Switching to another input method keeps the highlighted word.
+    type("slm");
+    frontend->call<ITestFrontend::pushCommitExpectation>("\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85");
+    instance->setCurrentInputMethod(ic, "testim", false);
+    CHECK(preedit().empty());
+    instance->setCurrentInputMethod(ic, "kanmli", false);
+
     // Focus moves to another window while a word is open: Fcitx5 commits the Latin text as typed
     // (once; the addon adds nothing), and the second window starts clean.
     type("slm");

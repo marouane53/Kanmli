@@ -35,7 +35,11 @@ bool isWordStart(char32_t c) {
     return (c < 0x250 && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= 0xC0 && c != 0xD7 && c != 0xF7))) || (c >= '0' && c <= '9');
 }
 
-bool isLetterOrDigit(char32_t c) { return isWordStart(c) || c >= 0x250; }
+// Letters and digits of other scripts count, but not the punctuation and symbol blocks (dashes, euro, arrows).
+bool isLetterOrDigit(char32_t c) {
+    bool symbol = (c >= 0x2000 && c <= 0x2BFF) || (c >= 0x3000 && c <= 0x303F);
+    return isWordStart(c) || (c >= 0x250 && !symbol);
+}
 
 bool isControl(char32_t c) { return c < 0x20 || c == 0x7f; }
 
@@ -59,29 +63,38 @@ void KanmliEngine::forget() {
 void KanmliEngine::activate(const InputMethodEntry &, InputContextEvent &) { forget(); }
 
 void KanmliEngine::deactivate(const InputMethodEntry &, InputContextEvent &event) {
-    // Fcitx5 (or the app) has already committed the Latin text as typed when the focus moved, as it
-    // does for all input methods that use a preedit. Committing the Arabic word too would add it
-    // after the Latin text, so the word is dropped.
     InputContext *ic = event.inputContext();
+    // The user switched to another input method: keep the highlighted word, as Composer.swift does.
+    if (event.type() == EventType::InputContextSwitchInputMethod && ic == ic_ && composing()) {
+        commit(ic, KANMLI_PICK);
+        forget();
+        return;
+    }
+    // On focus-out Fcitx5 (or the app) has already committed the Latin text as typed, as it does for
+    // all input methods that use a preedit. Committing the Arabic word too would add it after the
+    // Latin text, so the word is dropped.
     bool mine = ic == ic_;
     forget();
     if (mine) updateUI(ic);
 }
 
-void KanmliEngine::reset(const InputMethodEntry &, InputContextEvent &event) {
+void KanmliEngine::reset(const InputMethodEntry &, InputContextEvent &) {
     // The app moved the caret or cleared the field: the word is not wanted there.
-    InputContext *ic = event.inputContext();
-    bool mine = ic == ic_;
+    InputContext *old = ic_;
     // Also when idle: the Arabic-punctuation state and the core context belong to the old caret place.
     forget();
-    if (mine) updateUI(ic);
+    if (old) updateUI(old);
 }
 
 void KanmliEngine::keyEvent(const InputMethodEntry &, KeyEvent &event) {
     if (event.isRelease() || !core_->ok()) return;
     InputContext *ic = event.inputContext();
     // A word started in another context is not this one's.
-    if (composing() && ic != ic_) forget();
+    if (composing() && ic != ic_) {
+        InputContext *old = ic_;
+        forget();
+        updateUI(old);
+    }
     bool used = composing() ? handleComposing(ic, event.key()) : handleIdle(ic, event.key());
     if (used) event.filterAndAccept();
 }
@@ -112,17 +125,16 @@ bool KanmliEngine::handleComposing(InputContext *ic, const Key &key) {
     KeyStates mods = key.states() & kModifiers;
     const KeySym sym = key.sym();
 
-    // A modifier press alone is never a shortcut.
-    if (key.isModifier()) return false;
+    // A modifier press alone is never a shortcut. Lock keys and AltGr are not in Fcitx5's isModifier().
+    if (key.isModifier() || sym == FcitxKey_Caps_Lock || sym == FcitxKey_Num_Lock ||
+        sym == FcitxKey_Scroll_Lock || sym == FcitxKey_ISO_Level3_Shift || sym == FcitxKey_Mode_switch)
+        return false;
+    syncPage(ic);
 
     // Alt+1 ... Alt+5: choose a candidate of the page. Other Alt+digits are the app's.
     if (mods == KeyStates{KeyState::Alt} && sym >= FcitxKey_1 && sym <= FcitxKey_9) {
         int n = sym - FcitxKey_1;
-        int page = selected_ / kPageSize;
-        // The user may have turned the page with the mouse.
-        if (auto *pageable = dynamic_cast<PageableCandidateList *>(ic->inputPanel().candidateList().get()))
-            page = pageable->currentPage();
-        int first = page * kPageSize;
+        int first = selected_ / kPageSize * kPageSize;
         if (n < kPageSize && first + n < static_cast<int>(list_.choices())) {
             selected_ = first + n;
             commit(ic, KANMLI_PICK);
@@ -230,6 +242,16 @@ void KanmliEngine::clear(InputContext *ic) {
     selected_ = 0;
     navigated_ = false;
     if (ic) updateUI(ic);
+}
+
+// The user may have turned the page with the mouse: the selection moves to the first word of that page.
+void KanmliEngine::syncPage(InputContext *ic) {
+    auto *pageable = dynamic_cast<PageableCandidateList *>(ic->inputPanel().candidateList().get());
+    if (!pageable) return;
+    int page = pageable->currentPage();
+    if (page >= 0 && page != selected_ / kPageSize && page * kPageSize < static_cast<int>(list_.choices())) {
+        selected_ = page * kPageSize;
+    }
 }
 
 void KanmliEngine::move(InputContext *ic, int delta) {
