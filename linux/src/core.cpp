@@ -20,6 +20,7 @@ CandidateList toList(const char *json) {
     if (!json) return list;
     Json j = JsonParser::parse(json);
     list.raw = j.str("raw");
+    list.dialect = j.str("dialect");
     // A reply that is not a list (an error) is not accepted.
     list.accepted = j.at("accepted").type == Json::Bool && j.flag("accepted");
     list.sel = j.integer("sel");
@@ -89,6 +90,12 @@ void Core::reset() {
 
 void Core::clearContext() {
     if (kn_) kanmli_clear_context(kn_);
+}
+
+CandidateList Core::current() { return kn_ ? toList(kanmli_list(kn_)) : CandidateList{}; }
+
+void Core::setLearning(bool on) {
+    if (kn_) kanmli_set_learning(kn_, on);
 }
 
 void Core::setDialect(unsigned dialect) {

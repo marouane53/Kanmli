@@ -9,6 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Fcitx5Core REQUIRED)
 find_package(Fcitx5Utils REQUIRED)
+find_package(Fcitx5Config REQUIRED)
 include(GNUInstallDirs)
 
 get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
@@ -54,11 +55,11 @@ add_dependencies(kanmli_core kanmli_core_build)
 # The model and the word list are installed here; $KANMLI_DATA overrides it.
 set(KANMLI_DATA_DIR "${CMAKE_INSTALL_FULL_DATADIR}/kanmli")
 
-add_library(kanmli_lib STATIC src/core.cpp)
+add_library(kanmli_lib STATIC src/core.cpp src/composer.cpp)
 target_include_directories(kanmli_lib PUBLIC src "${ROOT}/core/include")
 target_compile_definitions(kanmli_lib PUBLIC KANMLI_DATA_DIR="${KANMLI_DATA_DIR}")
 target_compile_options(kanmli_lib PRIVATE -Wall -Wextra)
-target_link_libraries(kanmli_lib PUBLIC Fcitx5::Core Fcitx5::Utils kanmli_core)
+target_link_libraries(kanmli_lib PUBLIC Fcitx5::Core Fcitx5::Config Fcitx5::Utils kanmli_core)
 
 add_library(kanmli MODULE src/engine.cpp)
 target_link_libraries(kanmli PRIVATE kanmli_lib)
@@ -89,8 +90,13 @@ configure_file(data/kanmli-im.conf "${CMAKE_BINARY_DIR}/testing/inputmethod/kanm
 
 add_executable(addon_test tests/addon_test.cpp)
 target_compile_definitions(addon_test PRIVATE KANMLI_BUILD_DIR="${CMAKE_BINARY_DIR}")
-target_link_libraries(addon_test PRIVATE Fcitx5::Core Fcitx5::Utils Fcitx5::Module::TestFrontend Fcitx5::Module::TestIM)
+target_link_libraries(addon_test PRIVATE Fcitx5::Core Fcitx5::Config Fcitx5::Utils Fcitx5::Module::TestFrontend Fcitx5::Module::TestIM)
 add_dependencies(addon_test kanmli)
 add_test(NAME addon_test COMMAND addon_test)
 set_tests_properties(addon_test PROPERTIES ENVIRONMENT
-  "KANMLI_DATA=${CMAKE_BINARY_DIR}/testdata;KANMLI_HOME=${CMAKE_BINARY_DIR}/testhome")
+  "KANMLI_DATA=${CMAKE_BINARY_DIR}/testdata;KANMLI_HOME=${CMAKE_BINARY_DIR}/testhome;XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/testconf")
+
+add_executable(composer_test tests/composer_test.cpp)
+target_link_libraries(composer_test PRIVATE kanmli_lib)
+add_test(NAME composer_test COMMAND composer_test)
+set_tests_properties(composer_test PROPERTIES ENVIRONMENT "KANMLI_DATA=${CMAKE_BINARY_DIR}/testdata")

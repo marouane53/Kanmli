@@ -19,6 +19,8 @@ struct Item {
 // The candidate list for the word being typed.
 struct CandidateList {
     std::string raw;
+    // The dialect code of the core for this list: MAG, MSA, EGY ... (Automatic: its guess).
+    std::string dialect;
     bool accepted = true;
     int sel = 0;
     std::vector<Item> items;
@@ -67,7 +69,10 @@ public:
     CommitResult commit(int index, unsigned how);
     void reset();
     void clearContext();
+    // The list of the word being typed now.
+    CandidateList current();
     void setDialect(unsigned dialect);
+    void setLearning(bool on);
     void flush();
 
 private:

@@ -4,7 +4,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
+#include <fcitx-config/iniparser.h>
 #include <fcitx-utils/eventdispatcher.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
@@ -216,6 +219,51 @@ void run(Instance &inst) {
     CHECK(preedit().empty());
     instance->setCurrentInputMethod(ic, "kanmli", false);
 
+    // Ctrl+Shift+D between words: a toast in the window, and the choice is kept in the settings file.
+    CHECK(press(Key(FcitxKey_d, KeyState::Ctrl_Shift)));
+    CHECK(ic->inputPanel().auxUp().toString().find("Standard") != std::string::npos);
+    // (The test environment of Fcitx5 has no user folder, so the file itself is not written here.)
+    RawConfig current;
+    instance->addonManager().addon("kanmli")->getConfig()->save(current);
+    std::ostringstream saved;
+    writeAsIni(current, saved);
+    CHECK(saved.str().find("Dialect=Standard") != std::string::npos);
+    CHECK(saved.str().find("PreviousDialect=Darija") != std::string::npos);
+    CHECK(saved.str().find("AutoLearn=True") != std::string::npos);
+    // The window of an open word names the dialect.
+    type("ila");
+    CHECK(ic->inputPanel().auxDown().toString().find("Standard") != std::string::npos);
+    // The settings page (fcitx5-configtool) changes the dialect while the word is open.
+    RawConfig raw;
+    raw.setValueByPath("Dialect", "Egyptian");
+    instance->addonManager().addon("kanmli")->setConfig(raw);
+    CHECK(ic->inputPanel().auxDown().toString().find("Egyptian") != std::string::npos);
+    frontend->call<ITestFrontend::pushCommitExpectation>("ila");
+    press(Key(FcitxKey_Escape));
+    // Back to Darija for the next tests.
+    RawConfig back;
+    back.setValueByPath("Dialect", "Darija");
+    instance->addonManager().addon("kanmli")->setConfig(back);
+    CHECK(preedit().empty());
+
+    // Debug on: the log has the kind of each key, never the letters.
+    RawConfig debugOn;
+    debugOn.setValueByPath("Debug", "True");
+    instance->addonManager().addon("kanmli")->setConfig(debugOn);
+    type("q");
+    press(Key(FcitxKey_Down));
+    frontend->call<ITestFrontend::pushCommitExpectation>("q");
+    press(Key(FcitxKey_Escape));
+    RawConfig debugOff;
+    debugOff.setValueByPath("Debug", "False");
+    instance->addonManager().addon("kanmli")->setConfig(debugOff);
+    std::ifstream logFile(std::string(std::getenv("KANMLI_HOME")) + "/kanmli.log");
+    std::stringstream logged;
+    logged << logFile.rdbuf();
+    CHECK(logged.str().find("char used composing") != std::string::npos);
+    CHECK(logged.str().find("Down used composing") != std::string::npos);
+    CHECK(logged.str().find(" q ") == std::string::npos);
+
     // Focus moves to another window while a word is open: Fcitx5 commits the Latin text as typed
     // (once; the addon adds nothing), and the second window starts clean.
     type("slm");
@@ -239,6 +287,10 @@ int main() {
     const char *home = std::getenv("KANMLI_HOME");
     CHECK(home && *home);
     std::filesystem::remove_all(home);
+    // The settings file of Kanmli (dialect, auto-learn) is in the build folder too.
+    const char *conf = std::getenv("XDG_CONFIG_HOME");
+    CHECK(conf && *conf);
+    std::filesystem::remove_all(conf);
     // JSON numbers must not depend on the locale (a comma-decimal locale, when installed).
     for (const char *l : {"de_DE.UTF-8", "fr_FR.UTF-8"}) std::setlocale(LC_NUMERIC, l);
     // The addon and its config come from the build folder; the test frontend from Fcitx5.
