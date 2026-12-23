@@ -71,7 +71,24 @@ fn u32_at(bytes: &[u8], at: usize) -> Result<u32, String> {
         .ok_or_else(|| "the file is truncated".to_string())
 }
 
-/// Parse and validate a `.t3learn` file. Only CHOOSE / NEGATIVE records with a valid CRC are kept.
+fn is_safe_str(s: &str, allow_raw_sentinel: bool) -> bool {
+    if allow_raw_sentinel && s == crate::user::RAW_LATIN {
+        return true;
+    }
+    !s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    })
+}
+
+/// Parse and validate a `.t3learn` file. Only valid learning records with a valid CRC are kept.
 pub fn decode(bytes: &[u8]) -> Result<LearningFile, String> {
     if bytes.len() < 20 || &bytes[..8] != MAGIC {
         return Err("not a Type3arabi learning file".into());
@@ -84,19 +101,28 @@ pub fn decode(bytes: &[u8]) -> Result<LearningFile, String> {
     if count > MAX_RECORDS {
         return Err("the file is too large".into());
     }
-    let start = 16;
-    let end = start + count * RECORD_SIZE;
+    let start = 16usize;
+    let body_len = count
+        .checked_mul(RECORD_SIZE)
+        .ok_or_else(|| "the file is too large".to_string())?;
+    let end = start
+        .checked_add(body_len)
+        .ok_or_else(|| "the file is too large".to_string())?;
     let body = bytes
         .get(start..end)
         .ok_or_else(|| "the file is truncated".to_string())?;
-    let mut records = Vec::with_capacity(count);
+    let mut records = Vec::with_capacity(count.min(4096));
     for chunk in body.chunks_exact(RECORD_SIZE) {
         let mut buf = [0u8; RECORD_SIZE];
         buf.copy_from_slice(chunk);
         if let Some(rec) = JournalRecord::from_bytes(&buf) {
             if crate::journal::is_learning_kind(rec.kind)
-                && rec.latin_str().is_some()
-                && rec.arabic_str().is_some()
+                && rec
+                    .latin_str()
+                    .is_some_and(|l| !l.is_empty() && is_safe_str(l, false))
+                && rec
+                    .arabic_str()
+                    .is_some_and(|a| !a.is_empty() && is_safe_str(a, true))
             {
                 records.push(rec);
             }

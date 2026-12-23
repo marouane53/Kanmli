@@ -35,14 +35,22 @@ enum Migration {
     @discardableResult
     static func copyData(from old: URL, to new: URL) throws -> Int {
         let fm = FileManager.default
+        var st = stat()
+        guard lstat(new.path, &st) != 0 else { return 0 }   // exists (including dangling symlink)
         var isDir: ObjCBool = false
-        guard !fm.fileExists(atPath: new.path),
-              fm.fileExists(atPath: old.path, isDirectory: &isDir), isDir.boolValue else { return 0 }
-        let tmp = new.deletingLastPathComponent().appendingPathComponent(".\(new.lastPathComponent).copying")
-        try? fm.removeItem(at: tmp)
-        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
-        var copied = 0
+        guard fm.fileExists(atPath: old.path, isDirectory: &isDir), isDir.boolValue else { return 0 }
+        let oldVals = try old.resourceValues(forKeys: [.isSymbolicLinkKey])
+        guard oldVals.isSymbolicLink != true else { return 0 }
         let base = old.resolvingSymlinksInPath().standardizedFileURL.path
+        let newResolved = new.resolvingSymlinksInPath().standardizedFileURL.path
+        if newResolved == base || newResolved.hasPrefix(base + "/") { return 0 }
+        let tmp = new.deletingLastPathComponent()
+            .appendingPathComponent(".\(new.lastPathComponent).copying.\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        var moved = false
+        defer { if !moved { try? fm.removeItem(at: tmp) } }
+        var copied = 0
         guard let walk = fm.enumerator(at: old, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey]) else {
             return 0
         }
@@ -53,21 +61,24 @@ enum Migration {
             let target = tmp.appendingPathComponent(rel)
             let v = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
             if v.isDirectory == true {
-                try fm.createDirectory(at: target, withIntermediateDirectories: true)
+                try fm.createDirectory(at: target, withIntermediateDirectories: true,
+                                       attributes: [.posixPermissions: 0o700])
             } else if v.isRegularFile == true, !skip(url.lastPathComponent) {
-                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                       attributes: [.posixPermissions: 0o700])
                 try fm.copyItem(at: url, to: target)
                 if url.lastPathComponent == "journal.t3j" { try wholeRecords(target) }
                 copied += 1
             }
         }
         try fm.moveItem(at: tmp, to: new)
+        moved = true
         return copied
     }
 
     /// Locks and half-written temporary files belong to the process that made them.
     static func skip(_ name: String) -> Bool {
-        name == "compact.lock" || name.contains(".tmp") || name.hasSuffix(".tmp") || name == ".DS_Store"
+        name == "compact.lock" || name.hasSuffix(".tmp") || name.contains(".tmp-") || name == ".DS_Store"
     }
 
     /// Cut a journal to whole 128-byte records (the engine appends after the last byte).
@@ -85,18 +96,24 @@ enum Migration {
     static func copySettings(from domain: String, to store: UserDefaults) -> Bool {
         guard store.object(forKey: settingsMarker) == nil else { return false }
         store.set(true, forKey: settingsMarker)
-        guard store.object(forKey: "dialect") == nil else { return false }
         var any = false
         for key in settingsKeys {
             guard let v = CFPreferencesCopyAppValue(key as CFString, domain as CFString) else { continue }
-            any = true
             if key == "profile" {
+                guard store.object(forKey: "dialect") == nil else { continue }
                 let old = (v as? NSNumber)?.intValue ?? 0
-                let d: Dialect = old == Int(Dialect.standard.rawValue) ? .standard : .darija
+                let d: Dialect
+                switch old {
+                case Int(Dialect.standard.rawValue): d = .standard
+                case Int(Dialect.automatic.rawValue): d = .automatic
+                default: d = .darija
+                }
                 store.set(d.key, forKey: "dialect")
                 store.set((d == .darija ? Dialect.standard : Dialect.darija).key, forKey: "previousDialect")
+                any = true
             } else if store.object(forKey: key) == nil {
                 store.set(v, forKey: key)
+                any = true
             }
         }
         return any

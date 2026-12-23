@@ -44,9 +44,10 @@ pub struct CharLm<'a> {
 }
 
 impl<'a> CharLm<'a> {
-    /// Wrap a table; `None` when it is empty or its capacity is not a power of two.
+    /// Wrap a table; `None` when it is empty, not a power of two, or has no empty probe slot.
     pub fn new(table: &'a [ChlmEntry]) -> Option<Self> {
-        (table.len() > 1 && table.len().is_power_of_two()).then_some(Self { table })
+        (table.len() > 1 && table.len().is_power_of_two() && table.iter().any(|e| e.fp == 0))
+            .then_some(Self { table })
     }
 
     fn find(&self, codes: &[u8]) -> Option<f32> {

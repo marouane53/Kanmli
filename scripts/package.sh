@@ -20,7 +20,9 @@ PROFILE=""
 OUT="$ROOT/dist"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --out) OUT="$2"; shift 2 ;;
+    --out)
+      [ $# -ge 2 ] || { echo "--out requires a directory"; exit 1; }
+      OUT="$2"; shift 2 ;;
     -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)
       if [ -z "$PROFILE" ] && [ -f "$1" ]; then PROFILE="$1"
@@ -29,12 +31,19 @@ while [ $# -gt 0 ]; do
       shift ;;
   esac
 done
-TOOLCHAIN_NAME="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$ROOT/core/rust-toolchain.toml")"
+TOOLCHAIN="${KANMLI_TOOLCHAIN:-}"
+CARGO=(cargo)
+[ -n "$TOOLCHAIN" ] && CARGO+=("$TOOLCHAIN")
+if [ -n "$TOOLCHAIN" ]; then
+  TOOLCHAIN_NAME="${TOOLCHAIN#+}"
+else
+  TOOLCHAIN_NAME="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$ROOT/core/rust-toolchain.toml")"
+fi
 PKG_BUILD="$ROOT/build/package"
 APP="$PKG_BUILD/Kanmli.app"
 TOOL="$ROOT/build/rust/release/kanmli-profile"
 
-(cd "$ROOT/core" && CARGO_TARGET_DIR="$ROOT/build/rust" cargo build -q --release --locked --bin kanmli-profile)
+(cd "$ROOT/core" && CARGO_TARGET_DIR="$ROOT/build/rust" "${CARGO[@]}" build -q --release --locked --bin kanmli-profile)
 if [ -n "$PROFILE" ]; then
   echo "== checking the profile"
   "$TOOL" check "$PROFILE"
@@ -52,7 +61,7 @@ KANMLI_BUILD="$PKG_BUILD" KANMLI_ARCHS="$ARCHS" "$ROOT/scripts/build.sh" | grep 
 if [ -n "$PROFILE" ]; then
   echo "== putting the profile inside as the base"
   "$TOOL" normalize "$PROFILE" "$APP/Contents/Resources/base.kanmli"
-  codesign --force --sign - --timestamp=none "$APP" 2>/dev/null
+  codesign --force --sign - --timestamp=none "$APP"
   codesign --verify "$APP"
 fi
 
@@ -68,7 +77,7 @@ if [ -n "$PROFILE" ]; then
 fi
 cp "$ROOT/LICENSE" "$DIR/Licenses/LICENSE-Apache-2.0.txt"
 cp "$ROOT/NOTICE" "$DIR/Licenses/NOTICE.txt"
-for f in NOTICE.md COPYRIGHT.md DATASETS.md; do
+for f in LICENSE NOTICE.md COPYRIGHT.md DATASETS.md; do
   cp "$ROOT/vendor/type3arabi-1.1.5/$f" "$DIR/Licenses/type3arabi-$f"
 done
 cp "$ROOT/vendor/patches/kanmli-engine.patch" "$DIR/Licenses/type3arabi-changes-by-kanmli.patch"
@@ -84,14 +93,19 @@ DEST_DIR="$HOME/Library/Input Methods"
 DEST="$DEST_DIR/Kanmli.app"
 [ -d "$SRC" ] || { echo "Kanmli.app is not next to install.sh"; exit 1; }
 mkdir -p "$DEST_DIR"
-pkill -x Kanmli 2>/dev/null && sleep 0.5 || true
+if pkill -x -u "$(id -u)" Kanmli 2>/dev/null; then
+  for _ in $(seq 1 20); do
+    pgrep -x -u "$(id -u)" Kanmli >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+fi
 rm -rf "$DEST"
 ditto "$SRC" "$DEST"
 # This copy is not notarised by Apple, and macOS refuses to start a downloaded app that is not.
 # Remove the "downloaded from the internet" mark from this app only.
 xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
-"$DEST/Contents/MacOS/Kanmli" --migrate >/dev/null
-"$DEST/Contents/MacOS/Kanmli" --register >/dev/null
+"$DEST/Contents/MacOS/Kanmli" --migrate
+"$DEST/Contents/MacOS/Kanmli" --register
 echo "Installed $DEST"
 echo "If Kanmli is not in the input menu: System Settings > Keyboard > Text Input > Input Sources > Edit... > + > Arabic > Kanmli > Add."
 EOF
@@ -143,12 +157,13 @@ EOF
 
 mkdir -p "$OUT"
 if [ -n "$PROFILE" ]; then
-  STEM="$(basename "$PROFILE" | sed 's/\.[^.]*$//' | tr -c 'A-Za-z0-9._-' '-' | sed 's/-*$//')"
+  STEM="$(basename "$PROFILE" | sed 's/\.[^.]*$//' | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//; s/-*$//')"
+  [ -n "$STEM" ] || STEM="profile"
   ZIP="$OUT/Kanmli-$VERSION-$STEM.zip"
 else
   ZIP="$OUT/Kanmli-$VERSION.zip"
 fi
 rm -f "$ZIP"
-ditto -c -k --keepParent "$DIR" "$ZIP"
+ditto -c -k --keepParent --noextattr --norsrc "$DIR" "$ZIP"
 echo "== packaged ($ARCHS)"
 echo "$ZIP"

@@ -68,11 +68,15 @@ impl MemoryUser {
         if key.len() > 32 {
             return;
         }
-        self.clock += 1;
+        let base = strip_marks(word);
+        if base.len() > 84 {
+            return;
+        }
+        self.clock = self.clock.saturating_add(1);
         let list = self.choices.entry(key.to_string()).or_default();
         match list.iter_mut().find(|c| c.word == word) {
             Some(c) => {
-                c.count += 1;
+                c.count = c.count.saturating_add(1);
                 c.last = self.clock;
             }
             None => list.push(Choice {
@@ -83,14 +87,17 @@ impl MemoryUser {
         }
         list.sort_by_key(|c| std::cmp::Reverse(c.last));
         list.truncate(4);
-        let base = strip_marks(word);
-        *self.words.entry(base.clone()).or_default() += 1;
+        let w = self.words.entry(base.clone()).or_default();
+        *w = w.saturating_add(1);
         // Choosing w explicitly clears any earlier negative evidence against it (docs/03 §9.3).
-        self.neg.remove(&(key.to_string(), base.clone()));
+        if !self.neg.is_empty() {
+            self.neg.remove(&(key.to_string(), base.clone()));
+        }
         if rank > 0 && navigated {
             if let Some(t) = top.map(strip_marks) {
-                if t != base {
-                    *self.neg.entry((key.to_string(), t)).or_default() += 1;
+                if t != base && t.len() <= 84 {
+                    let n = self.neg.entry((key.to_string(), t)).or_default();
+                    *n = n.saturating_add(1);
                 }
             }
         }
@@ -103,21 +110,24 @@ impl MemoryUser {
     /// Kanmli: negative evidence also cancels the weak votes `word` had under `key`.
     pub fn record_negative(&mut self, key: &str, word: &str) {
         let word = strip_marks(word);
-        if key.len() > 32 || word.is_empty() {
+        if key.len() > 32 || word.is_empty() || word.len() > 84 {
             return;
         }
-        self.weak.remove(&(key.to_string(), word.clone()));
-        *self.neg.entry((key.to_string(), word)).or_default() += 1;
+        if !self.weak.is_empty() {
+            self.weak.remove(&(key.to_string(), word.clone()));
+        }
+        let n = self.neg.entry((key.to_string(), word)).or_default();
+        *n = n.saturating_add(1);
     }
 
     /// Kanmli: a weak vote (plain Space on the top candidate).
     pub fn record_weak(&mut self, key: &str, word: &str) {
         let base = strip_marks(word);
-        if key.len() > 32 || base.is_empty() {
+        if key.len() > 32 || base.is_empty() || base.len() > 84 {
             return;
         }
         let w = self.weak.entry((key.to_string(), base)).or_default();
-        *w = (*w + 1).min(1000);
+        *w = w.saturating_add(1).min(1000);
     }
 
     /// Kanmli: forget the choice `word` for `key` (exact text or base form), its weak votes and
@@ -204,6 +214,9 @@ impl MemoryUser {
 
     /// Negative evidence against the base form `word` under `key`.
     pub fn negative_count(&self, key: &str, word: &str) -> u32 {
+        if self.neg.is_empty() {
+            return 0;
+        }
         self.neg
             .get(&(key.to_string(), word.to_string()))
             .copied()
@@ -270,7 +283,10 @@ impl UserScorer for Layered<'_, '_> {
 
     fn sticky(&self, key: &str) -> Option<String> {
         for (i, l) in self.layers.iter().enumerate() {
-            if l.has_choice(key) {
+            if l.has_explicit(key) {
+                if !l.has_choice(key) {
+                    return None;
+                }
                 let w = l.sticky(key)?;
                 let b = strip_marks(&w);
                 return self.layers[..i]
@@ -292,26 +308,37 @@ impl UserScorer for MemoryUser {
                 .map(|c| c.count)
                 .sum::<u32>()
         }) as f32;
-        let weak = *self
-            .weak
-            .get(&(key.to_string(), word.to_string()))
-            .unwrap_or(&0) as f32;
+        let weak = if self.weak.is_empty() {
+            0.0
+        } else {
+            *self
+                .weak
+                .get(&(key.to_string(), word.to_string()))
+                .unwrap_or(&0) as f32
+        };
         let c = c + WEAK_WEIGHT * weak;
         let cw = *self.words.get(word).unwrap_or(&0) as f32;
-        let n = *self
-            .neg
-            .get(&(key.to_string(), word.to_string()))
-            .unwrap_or(&0) as f32;
+        let n = if self.neg.is_empty() {
+            0.0
+        } else {
+            *self
+                .neg
+                .get(&(key.to_string(), word.to_string()))
+                .unwrap_or(&0) as f32
+        };
         (1.0 + c).ln() + 0.3 * (1.0 + cw).ln() - 0.7 * (1.0 + n).ln()
     }
 
     fn sticky(&self, key: &str) -> Option<String> {
         let last = self.choices.get(key)?.first()?;
-        let negated = self
-            .neg
-            .get(&(key.to_string(), strip_marks(&last.word)))
-            .copied()
-            .unwrap_or(0);
+        let negated = if self.neg.is_empty() {
+            0
+        } else {
+            self.neg
+                .get(&(key.to_string(), strip_marks(&last.word)))
+                .copied()
+                .unwrap_or(0)
+        };
         (negated == 0).then(|| last.word.clone())
     }
 }
@@ -401,22 +428,69 @@ impl Reader<'_> {
 impl MemoryUser {
     /// Keep the `max_keys` most recently used keys (docs/03 §9.4 cap, LRU by last use).
     pub fn evict(&mut self, max_keys: usize) {
-        if self.choices.len() <= max_keys {
+        if max_keys == 0 {
+            self.choices.clear();
+            self.neg.clear();
+            self.weak.clear();
+            self.words.clear();
             return;
         }
-        let mut lasts: Vec<u64> = self
-            .choices
-            .values()
-            .map(|l| l.iter().map(|c| c.last).max().unwrap_or(0))
-            .collect();
-        lasts.sort_unstable_by(|a, b| b.cmp(a));
-        let cutoff = lasts[max_keys - 1];
-        self.choices
-            .retain(|_, l| l.iter().map(|c| c.last).max().unwrap_or(0) >= cutoff);
-        let keys: std::collections::HashSet<String> = self.choices.keys().cloned().collect();
-        self.neg.retain(|(k, _), _| keys.contains(k));
-        if self.weak.len() > max_keys {
+        if self.choices.len() > max_keys {
+            let mut lasts: Vec<u64> = self
+                .choices
+                .values()
+                .map(|l| l.iter().map(|c| c.last).max().unwrap_or(0))
+                .collect();
+            lasts.sort_unstable_by(|a, b| b.cmp(a));
+            let cutoff = lasts[max_keys - 1];
+            self.choices
+                .retain(|_, l| l.iter().map(|c| c.last).max().unwrap_or(0) >= cutoff);
+            let keys: std::collections::HashSet<String> = self.choices.keys().cloned().collect();
+            self.neg.retain(|(k, _), _| keys.contains(k));
             self.weak.retain(|(k, _), _| keys.contains(k));
+            self.words.clear();
+            for list in self.choices.values() {
+                for c in list {
+                    let w = self.words.entry(strip_marks(&c.word)).or_default();
+                    *w = w.saturating_add(c.count);
+                }
+            }
+        }
+        if self.weak.len() > max_keys {
+            let mut counts: Vec<u32> = self.weak.values().copied().collect();
+            counts.sort_unstable_by(|a, b| b.cmp(a));
+            let cutoff = counts[max_keys - 1];
+            self.weak
+                .retain(|(k, _), &mut c| c > cutoff || self.choices.contains_key(k));
+            if self.weak.len() > max_keys {
+                let mut kept = 0usize;
+                self.weak.retain(|_, _| {
+                    if kept < max_keys {
+                        kept += 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+        if self.neg.len() > max_keys {
+            let mut counts: Vec<u32> = self.neg.values().copied().collect();
+            counts.sort_unstable_by(|a, b| b.cmp(a));
+            let cutoff = counts[max_keys - 1];
+            self.neg
+                .retain(|(k, _), &mut c| c > cutoff || self.choices.contains_key(k));
+            if self.neg.len() > max_keys {
+                let mut kept = 0usize;
+                self.neg.retain(|_, _| {
+                    if kept < max_keys {
+                        kept += 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
         }
     }
 

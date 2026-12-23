@@ -71,11 +71,12 @@ struct Recent {
     var length: Int { (word as NSString).length }
 }
 
-/// Arabic letters (and the marks and tatweel that sit on them): what a word is made of.
+/// Arabic letters (and the marks that sit on them, including Arabic Supplement such as Moroccan ݣ).
 func isArabicLetter(_ c: Character) -> Bool {
     c.unicodeScalars.allSatisfy { s in
-        (0x0621...0x064A).contains(s.value) || (0x064B...0x0652).contains(s.value)
-            || (0x0671...0x06D3).contains(s.value) || s.value == 0x0640
+        (0x0621...0x063A).contains(s.value) || (0x0641...0x064A).contains(s.value)
+            || (0x064B...0x0655).contains(s.value) || s.value == 0x0670
+            || (0x0671...0x06D3).contains(s.value) || (0x0750...0x077F).contains(s.value)
     }
 }
 
@@ -113,7 +114,7 @@ final class Composer {
     var now: () -> Date = Date.init
 
     var composing: Bool { !list.isEmpty }
-    private var choiceCount: Int { max(0, list.items.count - 1) }   // the raw-Latin item is last
+    private var choiceIndices: [Int] { list.choiceIndices }
 
     init(engine: Engine, display: CandidateDisplay) {
         self.engine = engine
@@ -138,7 +139,7 @@ final class Composer {
     func deactivate(client: TextClient) {
         if composing { commit(.enter, client: client) }
         settle(client: client)
-        finalize(all: true)
+        finalize()
         reset()
         display.hide()
     }
@@ -147,12 +148,18 @@ final class Composer {
     func commitComposition(client: TextClient) {
         if composing { commit(.enter, client: client) }
         settle(client: client)
+        anchor = nil
+        joinerEnd = nil
+        erased = nil
+        layout?.clearDeadKey()
         display.hide()
     }
 
     func mouseDown() {
         anchor = nil
         joinerEnd = nil
+        erased = nil
+        layout?.clearDeadKey()
     }
 
     private func reset() {
@@ -194,10 +201,11 @@ final class Composer {
             return true
         }
 
-        // ⌥1…⌥9: choose a candidate.
-        if composing && k.option && !k.command && !k.control, let digit = Key.digitRow[code], digit != "0",
-           let n = digit.wholeNumberValue, n - 1 < choiceCount {
-            selected = n - 1
+        // ⌥1…⌥9: choose an Arabic candidate (never Shift+Option, which types symbols on AZERTY).
+        if composing && k.option && !k.shift && !k.command && !k.control,
+           let digit = Key.digitRow[code], digit != "0",
+           let n = digit.wholeNumberValue, n - 1 < choiceIndices.count {
+            selected = choiceIndices[n - 1]
             commit(.pick, client: client)
             return true
         }
@@ -206,6 +214,8 @@ final class Composer {
         if k.command || k.control {
             if composing { commit(.enter, client: client) }
             anchor = nil
+            erased = nil
+            layout?.clearDeadKey()
             return false
         }
 
@@ -261,10 +271,14 @@ final class Composer {
 
     private func handleIdle(_ k: KeyPress, code: UInt16, client: TextClient) -> Bool {
         if code == Key.delete {
+            layout?.clearDeadKey()
             if var a = anchor, a.trailingSpace {   // first Backspace after a word: the app deletes the space
                 a.trailingSpace = false
                 anchor = a
-                shiftHistory(from: client.selectedRange().location - 1, by: -1, inside: true)
+                let loc = client.selectedRange().location
+                if loc != NSNotFound && loc > 0 {
+                    shiftHistory(from: loc - 1, by: -1, inside: true)
+                }
                 return false
             }
             if reopenAfterBackspace(client: client) { return true }
@@ -280,11 +294,12 @@ final class Composer {
              Key.pageUp, Key.pageDown, Key.home, Key.end, Key.forwardDelete:
             layout?.clearDeadKey()
             joinerEnd = nil
+            erased = nil
             return false
         default:
             break
         }
-        guard let s = character(for: k) else { return layout != nil }   // dead key pending: swallow it
+        guard let s = character(for: k) else { return layout?.hasPendingDeadKey ?? false }   // dead key pending: swallow it
         if s.count == 1, let c = s.first, !k.option, isWordStart(c) {
             let touching = touchingArabic(client: client)
             let l = engine.push(c)
@@ -296,6 +311,7 @@ final class Composer {
                 return true
             }
         }
+        erased = nil
         // Not the start of a word: type the character ourselves, so it follows the letters layout.
         if lastArabic && s.count == 1 && ",;?".contains(s) {
             client.insert(String(Engine.arabicPunctuation(s.first!)))
@@ -358,8 +374,12 @@ final class Composer {
         case Key.tab:
             move(k.shift ? -1 : 1, client: client)
             return true
-        case Key.left, Key.right, Key.home, Key.end, Key.forwardDelete:
+        case Key.left, Key.right, Key.home, Key.end:
             commit(.enter, client: client)
+            return false
+        case Key.forwardDelete:
+            commit(.enter, client: client)
+            noteHostEdit(client: client, backward: false)
             return false
         default:
             break
@@ -369,7 +389,7 @@ final class Composer {
         if s.count == 1, let c = s.first, !k.option {
             let l = engine.push(c)
             if l.accepted {
-                show(l, client: client)
+                if !l.isEmpty { show(l, client: client) }
                 return true
             }
         }
@@ -379,24 +399,34 @@ final class Composer {
         let arabic = r.arabic || (r.kind == "Number" && before)
         let out = arabic && s.count == 1 ? String(Engine.arabicPunctuation(s.first!)) : s
         client.insert(out)
-        shiftHistory(from: client.selectedRange().location - (out as NSString).length, by: (out as NSString).length)
+        let loc = client.selectedRange().location
+        let outLen = (out as NSString).length
+        if loc != NSNotFound && loc >= outLen {
+            shiftHistory(from: loc - outLen, by: outLen)
+        }
         lastArabic = arabic
         anchor = nil
         return true
     }
 
     private func move(_ delta: Int, client: TextClient) {
-        guard choiceCount > 0 else { return }
+        let choices = choiceIndices
+        guard !choices.isEmpty else { return }
         navigated = true
-        if !expanded && (delta > 1 || selected + delta >= Settings.collapsedCount) { expanded = true }
-        var s = selected + delta
-        if delta == 1 || delta == -1 {
-            s = (s + choiceCount) % choiceCount   // wrap
+        let pos: Int
+        if let cur = choices.firstIndex(of: selected) {
+            if delta == 1 || delta == -1 {
+                pos = (cur + delta + choices.count) % choices.count   // wrap
+            } else {
+                pos = min(max(0, cur + delta), choices.count - 1)
+            }
         } else {
-            s = min(max(0, s), choiceCount - 1)
+            // Currently on raw_first: Down enters the first Arabic choice, Up wraps to the last.
+            pos = delta < 0 ? choices.count - 1 : 0
         }
-        selected = s
-        if selected >= Settings.collapsedCount { expanded = true }   // keep the highlight visible
+        if !expanded && (delta > 1 || pos >= Settings.collapsedCount) { expanded = true }
+        selected = choices[pos]
+        if pos >= Settings.collapsedCount { expanded = true }   // keep the highlight visible
         showPanel(client: client)
     }
 
@@ -442,7 +472,11 @@ final class Composer {
         switch how {
         case .raw: text = raw
         case .rawSpace: text = raw + " "
-        default: text = selected < choiceCount ? list.items[selected].t : (list.items.first?.t ?? raw)
+        default:
+            let choices = choiceIndices
+            text = (selected < list.items.count && !list.items[selected].isRawLatin)
+                ? list.items[selected].t
+                : (choices.first.map { list.items[$0].t } ?? raw)
         }
         engine.reset()
         client.insert(text)
@@ -456,16 +490,18 @@ final class Composer {
         let caret = client.selectedRange().location
         if caret != NSNotFound {
             let n = (text as NSString).length
-            shiftHistory(from: caret - n, by: n, inside: true)
+            if caret >= n {
+                shiftHistory(from: caret - n, by: n, inside: true)
+            }
             pendingCheck = caret
         }
         return CommitResult(t: text, space: false, latin: raw, key: "", weak: false, rank: selected,
                             arabic: text.contains(where: isArabicLetter), kind: "Letter")
     }
 
-    /// A row clicked in the panel.
+    /// A row clicked in the panel (`index` is into the full `list.items`).
     func pick(_ index: Int, client: TextClient) {
-        guard composing, index >= 0, index < choiceCount else { return }
+        guard composing, choiceIndices.contains(index) else { return }
         selected = index
         commit(.pick, client: client)
     }
@@ -528,8 +564,8 @@ final class Composer {
             }
         }
         shiftHistory(from: start, by: inserted)
-        finalize(all: false)
-        if r.arabic && !r.key.isEmpty {
+        finalize()
+        if r.arabic && !r.key.isEmpty && r.kind != "Joiner" && r.kind != "Laughter" {
             history.append(Recent(key: r.key, original: r.t, word: r.t, start: start, time: now(), editedAt: nil))
         }
         prune()
@@ -554,12 +590,21 @@ final class Composer {
     }
 
     /// Re-read the word around a pending edit; if it is a recent word, note its new form.
+    /// Does not merge two distinct words together across a deleted space.
     func settle(client: TextClient) {
         guard let at = pendingCheck else { return }
         pendingCheck = nil
         guard let (start, word) = wordAround(client: client, at: at), !word.isEmpty else { return }
         let end = start + (word as NSString).length
-        guard let i = history.lastIndex(where: { $0.start <= end && start <= $0.start + $0.length + 1 }) else { return }
+        guard let i = history.lastIndex(where: { $0.start <= at && at <= $0.start + $0.length }) else { return }
+        // If another recent word overlaps the resulting span, a space between two words was deleted.
+        let mergesAnother = history.indices.contains { j in
+            j != i && history[j].start < end && start < history[j].start + history[j].length
+        }
+        if mergesAnother {
+            history.removeAll { $0.start < end && start < $0.start + $0.length }
+            return
+        }
         if history[i].word != word {
             history[i].word = word
             history[i].start = start
@@ -569,7 +614,7 @@ final class Composer {
 
     /// Learn the corrections of words edited in place (route b): called when the next word is committed
     /// and when typing ends here.
-    private func finalize(all: Bool) {
+    private func finalize() {
         for i in history.indices {
             let e = history[i]
             guard e.word != e.original, let at = e.editedAt else { continue }
@@ -604,9 +649,11 @@ final class Composer {
     private func touchingArabic(client: TextClient) -> Int? {
         let caret = client.selectedRange()
         guard caret.location != NSNotFound, caret.length == 0, joinerEnd != caret.location else { return nil }
-        let before = caret.location > 0 ? client.text(in: NSRange(location: caret.location - 1, length: 1)) : nil
-        let after = client.text(in: NSRange(location: caret.location, length: 1))
-        let b = before?.first.map(isArabicLetter) ?? false
+        let before = caret.location > 0
+            ? client.text(in: NSRange(location: max(0, caret.location - 2), length: min(2, caret.location)))
+            : nil
+        let after = client.text(in: NSRange(location: caret.location, length: 2))
+        let b = before?.last.map(isArabicLetter) ?? false
         let a = after?.first.map(isArabicLetter) ?? false
         switch (b, a) {
         case (true, true): return 1
@@ -629,7 +676,8 @@ final class Composer {
         setDialect(Settings.previousDialect)
         if composing {
             if !letterMode { list = engine.current() }
-            selected = 0
+            selected = list.items.first?.isRawLatin == true ? 0 : (choiceIndices.first ?? 0)
+            expanded = false
             showPanel(client: client)
         } else {
             let d = Settings.dialect

@@ -11,18 +11,101 @@
 //! kanmli-profile journal-check COPY_OF_USER_FOLDER --model M
 //! ```
 
-use kanmli_core::profile::Profile;
+use kanmli_core::profile::{is_unsafe_display_char, Profile, MAX_PROFILE_BYTES};
 use kanmli_core::{Kanmli, KANMLI_DARIJA, KANMLI_STANDARD};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
+use std::sync::atomic::{AtomicU64, Ordering};
+use t3a_engine::journal::RECORD_SIZE;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn fail(msg: &str) -> ! {
     eprintln!("kanmli-profile: {msg}");
     exit(1)
 }
 
+fn sanitize_terminal(s: &str) -> String {
+    s.chars().filter(|&c| !is_unsafe_display_char(c)).collect()
+}
+
+fn read_limited(path: &str, max_bytes: u64) -> String {
+    let f = File::open(path).unwrap_or_else(|e| fail(&format!("{path}: {e}")));
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        fail(&format!("{path}: not a regular file"));
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .unwrap_or_else(|e| fail(&format!("{path}: {e}")));
+    if buf.len() as u64 > max_bytes {
+        fail(&format!("{path}: file is too large"));
+    }
+    String::from_utf8(buf).unwrap_or_else(|e| fail(&format!("{path}: {e}")))
+}
+
+fn write_atomic_private(path: &Path, text: &str) {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        fail(&format!("{}: {e}", path.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        fail(&format!("{}: {e}", path.display()));
+    }
+}
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn create(prefix: &str) -> Self {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let mut created = dir.clone();
+        let mut n = 0u32;
+        loop {
+            match std::fs::create_dir(&created) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => {
+                    n += 1;
+                    created = std::env::temp_dir().join(format!("{prefix}-{}-{seq}-{n}", std::process::id()));
+                }
+                Err(e) => fail(&format!("cannot create temporary directory: {e}")),
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&created, std::fs::Permissions::from_mode(0o700));
+        }
+        TempDir(created)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn read(path: &str) -> (Profile, usize) {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{path}: {e}")));
+    let text = read_limited(path, MAX_PROFILE_BYTES);
     Profile::parse(&text).unwrap_or_else(|e| fail(&format!("{path}: {e}")))
 }
 
@@ -51,10 +134,8 @@ fn journal_check(dir: &Path, model: &Path) {
     let snapshot = dir.join("snapshot.t3u");
     let j0 = std::fs::read(&journal).unwrap_or_default();
     let s0 = std::fs::read(&snapshot).ok();
-    let scratch = dir.parent().unwrap_or(dir).join("kanmli-profile-check");
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).unwrap();
-    let file = scratch.join("check.kanmli");
+    let scratch = TempDir::create("kanmli-profile-check");
+    let file = scratch.0.join("check.kanmli");
 
     let mut kn = Kanmli::open_with_user(model, dir, None).unwrap_or_else(|| fail("cannot open the model"));
     let (choices, negs, weak) = kn.learned_counts();
@@ -64,7 +145,7 @@ fn journal_check(dir: &Path, model: &Path) {
         kn.set_dialect_pub(p);
         before.extend(keys.iter().map(|k| kn.top(k)));
     }
-    let mut stock_kn = Kanmli::open_for_eval(model, None).unwrap();
+    let mut stock_kn = Kanmli::open_for_eval(model, None).unwrap_or_else(|| fail("cannot open the model"));
     let mut stock = Vec::new();
     for p in [KANMLI_DARIJA, KANMLI_STANDARD] {
         stock_kn.set_dialect_pub(p);
@@ -75,8 +156,8 @@ fn journal_check(dir: &Path, model: &Path) {
     let j1 = std::fs::read(&journal).unwrap_or_default();
     let s1 = std::fs::read(&snapshot).ok();
 
-    let fresh = scratch.join("fresh/user");
-    let mut f = Kanmli::open_with_user(model, &fresh, None).unwrap();
+    let fresh = scratch.0.join("fresh/user");
+    let mut f = Kanmli::open_with_user(model, &fresh, None).unwrap_or_else(|| fail("cannot open the model"));
     f.load_profile_pub(&file, true).unwrap_or_else(|e| fail(&e.to_string()));
     let mut after = Vec::new();
     for p in [KANMLI_DARIJA, KANMLI_STANDARD] {
@@ -84,7 +165,7 @@ fn journal_check(dir: &Path, model: &Path) {
         after.extend(keys.iter().map(|k| f.top(k)));
     }
     drop(f);
-    let _ = std::fs::remove_dir_all(&scratch);
+    drop(scratch);
 
     let n = before.len();
     // Why a first choice differs, as evidence counts only (no words).
@@ -105,7 +186,7 @@ fn journal_check(dir: &Path, model: &Path) {
     let reproduced = changed.iter().filter(|&&i| before[i] == after[i]).count();
     println!(
         "journal: {} records ({} bytes){}",
-        j0.len() / 128,
+        j0.len() / RECORD_SIZE,
         j0.len(),
         if j0 == j1 && s0 == s1 { ", unchanged after open and close" } else { ", CHANGED" }
     );
@@ -141,8 +222,8 @@ fn evidence(model: &Path, dir: &Path, key: &str) -> (usize, u32, u32) {
 /// Check the default word list: problems with their line (exit 1 if any), counts, and how many rows of
 /// each `--against` list have a listed spelling (those rows measure the list, not the engine).
 fn check_words(path: &str, against: &[String]) {
-    use kanmli_core::words::{key_of, Words};
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{path}: {e}")));
+    use kanmli_core::words::{key_of, Words, MAX_WORDS_BYTES};
+    let text = read_limited(path, MAX_WORDS_BYTES);
     let (w, problems) = Words::parse(&text);
     let (words, names) = w.counts();
     println!(
@@ -152,18 +233,19 @@ fn check_words(path: &str, against: &[String]) {
     );
     let keys: std::collections::HashSet<&str> = w.rows.iter().map(|r| r.key.as_str()).collect();
     for list in against {
-        let t = std::fs::read_to_string(list).unwrap_or_else(|e| fail(&format!("{list}: {e}")));
+        let t = read_limited(list, MAX_WORDS_BYTES);
         let latin: Vec<&str> = t
+            .trim_start_matches('\u{feff}')
             .lines()
             .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-            .filter_map(|l| l.split('\t').next())
-            .filter(|c| !matches!(*c, "latin" | "arabizi"))
+            .filter_map(|l| l.split('\t').next().map(str::trim))
+            .filter(|c| !c.eq_ignore_ascii_case("latin") && !c.eq_ignore_ascii_case("arabizi"))
             .collect();
-        let hits = latin.iter().filter(|c| key_of(c.trim()).is_some_and(|k| keys.contains(k.as_str()))).count();
+        let hits = latin.iter().filter(|c| key_of(c).is_some_and(|k| keys.contains(k.as_str()))).count();
         println!("  {hits} of {} rows of {list} have a listed spelling", latin.len());
     }
     for p in &problems {
-        eprintln!("{path}: {p}");
+        eprintln!("{path}: line {}: {}", p.line, sanitize_terminal(&p.what));
     }
     if !problems.is_empty() {
         fail(&format!("{} problems in {path}", problems.len()));
@@ -182,7 +264,7 @@ fn main() {
         }
         Some("normalize") if args.len() >= 3 => {
             let (p, _) = read(&args[1]);
-            std::fs::write(&args[2], p.write()).unwrap_or_else(|e| fail(&e.to_string()));
+            write_atomic_private(Path::new(&args[2]), &p.write());
         }
         Some("listing") if args.len() >= 3 => {
             let (p, _) = read(&args[1]);
@@ -193,10 +275,12 @@ fn main() {
             } else {
                 Profile::note_for_owner(name)
             };
-            std::fs::write(&args[2], p.listing(&note, &|w| kn.is_in_dictionary(w)))
-                .unwrap_or_else(|e| fail(&e.to_string()));
+            write_atomic_private(Path::new(&args[2]), &p.listing(&note, &|w| kn.is_in_dictionary(w)));
         }
         Some("check-words") if args.len() >= 2 => {
+            if args[1].starts_with("--") {
+                fail("usage: kanmli-profile check-words FILE [--against LIST...]");
+            }
             let against: Vec<String> = args.iter().skip_while(|a| *a != "--against").skip(1).cloned().collect();
             check_words(&args[1], &against)
         }

@@ -1,7 +1,17 @@
 # Build output and packages
 build/
 dist/
+core/target/
 # The language model: scripts/fetch-model.sh downloads it
 models/*.dat
+models/*.download*
+# Local IDE, profiles, journals and logs
+.idea/
+*.kanmli
+*.lyprofile
+* - listing.txt
+*.log
+*.t3j
+*.t3u
 # macOS
 .DS_Store

@@ -1,4 +1,5 @@
 import Cocoa
+import Carbon
 import InputMethodKit
 import UniformTypeIdentifiers
 
@@ -64,6 +65,7 @@ final class KanmliInputController: IMKInputController {
     }
 
     override func deactivateServer(_ sender: Any!) {
+        CandidatePanel.shared.onPick = nil
         if let c = client(sender) { composer.deactivate(client: c) }
         CandidatePanel.shared.hide()
         Engine.shared.flush()
@@ -75,16 +77,18 @@ final class KanmliInputController: IMKInputController {
     }
 
     override func recognizedEvents(_ sender: Any!) -> Int {
-        Int(NSEvent.EventTypeMask([.keyDown, .leftMouseDown]).rawValue)
+        Int(NSEvent.EventTypeMask([.keyDown, .leftMouseDown, .rightMouseDown]).rawValue)
     }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event, let c = client(sender), Engine.shared.isReady else { return false }
-        if event.type == .leftMouseDown {
+        if event.type == .leftMouseDown || event.type == .rightMouseDown {
             composer.mouseDown()
             return false
         }
         guard event.type == .keyDown else { return false }
+        // Never compose or log during macOS Secure Event Input (password fields, sudo prompts).
+        if IsSecureEventInputEnabled() { return false }
         let f = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let k = KeyPress(keyCode: event.keyCode, shift: f.contains(.shift), option: f.contains(.option),
                          command: f.contains(.command), control: f.contains(.control),
@@ -186,7 +190,6 @@ final class KanmliInputController: IMKInputController {
         a.addButton(withTitle: "Forget Everything")
         a.addButton(withTitle: "Cancel")
         a.alertStyle = .warning
-        a.window.appearance = NSAppearance(named: .aqua)
         if a.runModal() == .alertFirstButtonReturn { Engine.shared.forget() }
     }
 
@@ -195,7 +198,6 @@ final class KanmliInputController: IMKInputController {
         NSApp.activate(ignoringOtherApps: true)
         let items = Engine.shared.recent(20)
         let a = NSAlert()
-        a.window.appearance = NSAppearance(named: .aqua)
         a.messageText = "Recently learned"
         guard !items.isEmpty else {
             a.informativeText = "Nothing learned yet. Words you pick from the list or correct afterwards appear here."
@@ -211,8 +213,11 @@ final class KanmliInputController: IMKInputController {
         a.addButton(withTitle: "Close")
         a.addButton(withTitle: "Forget This One")
         if a.runModal() == .alertSecondButtonReturn {
-            let it = items[popup.indexOfSelectedItem]
-            Engine.shared.forgetItem(latin: it.latin, word: it.raw ? "" : it.word)
+            let idx = popup.indexOfSelectedItem
+            if idx >= 0, idx < items.count {
+                let it = items[idx]
+                Engine.shared.forgetItem(latin: it.latin, word: it.raw ? "" : it.word)
+            }
         }
     }
 
@@ -222,10 +227,14 @@ final class KanmliInputController: IMKInputController {
     /// Profiles saved by version 0.3 (`.lyprofile`) open too.
     private static let profileTypeV03 = UTType(filenameExtension: "lyprofile", conformingTo: .plainText) ?? .plainText
 
+    private func errorMessage(_ err: String, fallback: String) -> String {
+        guard !err.isEmpty else { return fallback }
+        return err.prefix(1).uppercased() + err.dropFirst() + "."
+    }
+
     private func alert(_ title: String, _ text: String, _ buttons: [String] = ["OK"]) -> NSApplication.ModalResponse {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
-        a.window.appearance = NSAppearance(named: .aqua)
         a.messageText = title
         a.informativeText = text
         for b in buttons { a.addButton(withTitle: b) }
@@ -236,7 +245,6 @@ final class KanmliInputController: IMKInputController {
     private func saveWriting() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSSavePanel()
-        panel.appearance = NSAppearance(named: .aqua)
         panel.title = "Save my writing"
         panel.message = "What Kanmli learned from you that differs from its own suggestions, and a listing to read before you share it."
         panel.nameFieldStringValue = "My writing.\(Engine.profileExtension)"
@@ -245,9 +253,15 @@ final class KanmliInputController: IMKInputController {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let stem = url.deletingPathExtension().lastPathComponent
         let listing = url.deletingLastPathComponent().appendingPathComponent("\(stem) - listing.txt")
+        if FileManager.default.fileExists(atPath: listing.path) {
+            let confirm = alert("Replace “\(listing.lastPathComponent)”?",
+                                "A file with this name already exists next to the profile and will be replaced.",
+                                ["Replace", "Cancel"])
+            guard confirm == .alertFirstButtonReturn else { return }
+        }
         let r = Engine.shared.saveProfile(to: url, listing: listing, name: stem)
         guard r.ok else {
-            _ = alert("Not saved", r.error.isEmpty ? "The file could not be written." : r.error.prefix(1).uppercased() + r.error.dropFirst() + ".")
+            _ = alert("Not saved", errorMessage(r.error, fallback: "The file could not be written."))
             return
         }
         let answer = alert("Saved \(r.entries) entries", """
@@ -271,21 +285,20 @@ final class KanmliInputController: IMKInputController {
         guard answer == .alertFirstButtonReturn else { return }
         let r = Engine.shared.useAsBase()
         _ = r.ok ? alert("The base now has \(r.entries) entries", r.summary + ".")
-                 : alert("The base was not changed", r.error.prefix(1).uppercased() + r.error.dropFirst() + ".")
+                 : alert("The base was not changed", errorMessage(r.error, fallback: "The base could not be updated."))
     }
 
     /// "Load a writing profile…": as the base, or added to your own learning.
     private func loadWritingProfile() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
-        panel.appearance = NSAppearance(named: .aqua)
         panel.title = "Load a writing profile"
         panel.allowedContentTypes = [Self.profileType, Self.profileTypeV03]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let check = Engine.shared.checkProfile(url)
         guard check.ok else {
-            _ = alert("This file cannot be loaded", check.error.prefix(1).uppercased() + check.error.dropFirst() + ".")
+            _ = alert("This file cannot be loaded", errorMessage(check.error, fallback: "The file could not be read."))
             return
         }
         let current = Engine.shared.baseInfo()
@@ -301,7 +314,7 @@ final class KanmliInputController: IMKInputController {
         guard answer != .alertThirdButtonReturn else { return }
         let r = Engine.shared.loadProfile(url, asBase: answer == .alertFirstButtonReturn)
         _ = r.ok ? alert("Loaded \(r.entries) entries", r.summary + ".")
-                 : alert("Not loaded", r.error.prefix(1).uppercased() + r.error.dropFirst() + ".")
+                 : alert("Not loaded", errorMessage(r.error, fallback: "The profile could not be loaded."))
     }
 
     private func removeBase() {
@@ -330,7 +343,6 @@ final class KanmliInputController: IMKInputController {
         Engine: Type3arabi 1.1.5 (Apache-2.0). Language model: CC BY-NC-SA 4.0, personal non-commercial use.
         Learned words: \(Engine.userDirectory.path)
         """
-        a.window.appearance = NSAppearance(named: .aqua)
         a.runModal()
     }
 }

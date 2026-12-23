@@ -160,7 +160,9 @@ with `scripts/package.sh "My writing.kanmli"` (read the listing first: every ent
 - Before it changes the base, Kanmli copies the folder to `~/Library/Application Support/Kanmli/backups/`
   (the last 10 copies are kept). Settings are in the defaults domain `org.kanmli.inputmethod.Kanmli`.
 - A debug log exists for troubleshooting (`defaults write org.kanmli.inputmethod.Kanmli debug -bool
-  true`): key codes only, never the characters typed. It is off by default.
+  true`): it logs key codes (not characters), though key codes combined with your active keyboard
+  layout can reconstruct typed text. It is off by default, created with `0600` permissions, and rotated
+  at 1 MB (`~/Library/Logs/Kanmli.log`).
 
 ## Build from source
 
@@ -200,11 +202,12 @@ scripts/install.sh
   `INSTALL.txt`, the licences). With a profile file, it builds a copy with that profile as its base.
 
 **The default word list.** `data/default-words.tsv`, one row per spelling, four columns separated by tabs:
-the Latin as typed, the Arabic (letters and harakat; a two-word name may have one space), `word` or
+the Latin as typed, the Arabic (letters and harakat; a name or set phrase of up to three words may
+have single spaces), `word` or
 `name`, and the dialects it applies to (`MAG` for Darija, `MSA`, `EGY`, `LEV`, `GLF`, `IRQ`, several
 separated by commas, or `all`). `scripts/build.sh` checks it and stops at a problem, with its line: a
 column missing, a character that is not Arabic, or two rows that give different words for the same
-spelling and dialect. In this version the list is empty. A listed word is matched on the whole typed
+spelling and dialect. In this version the list has 183 reviewed entries. A listed word is matched on the whole typed
 spelling only: it is not found behind a prefix typed in the same word (`w`, `b`, `l`, `f`, the article).
 
 ## Licences and credits

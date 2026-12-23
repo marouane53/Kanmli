@@ -146,12 +146,10 @@ impl<'a> DiacView<'a> {
         }
         let h = self.headers[diac_idx];
         let start = h.first as usize;
-        let end = start + h.n as usize;
-        if end <= self.variants.len() {
-            &self.variants[start..end]
-        } else {
-            &[]
-        }
+        let Some(end) = start.checked_add(h.n as usize) else {
+            return &[];
+        };
+        self.variants.get(start..end).unwrap_or(&[])
     }
 }
 
@@ -421,14 +419,19 @@ impl<'a> DataView<'a> {
         let prev_count = u32_at(raw, 0) as usize;
         let pair_count = u32_at(raw, 4) as usize;
 
-        let offsets_bytes_len = (prev_count + 1) * 4;
-        if 8 + offsets_bytes_len > raw.len() {
+        let offsets_bytes_len = prev_count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(DataError::CorruptSection(kind::BIGR))?;
+        let pairs_start = 8usize
+            .checked_add(offsets_bytes_len)
+            .ok_or(DataError::CorruptSection(kind::BIGR))?;
+        if pairs_start > raw.len() {
             return Err(DataError::CorruptSection(kind::BIGR));
         }
-        let offsets: &[u32] = bytemuck::try_cast_slice(&raw[8..8 + offsets_bytes_len])
+        let offsets: &[u32] = bytemuck::try_cast_slice(&raw[8..pairs_start])
             .map_err(|_| DataError::CorruptSection(kind::BIGR))?;
 
-        let pairs_start = 8 + offsets_bytes_len;
         let pairs: &[BigramPair] = bytemuck::try_cast_slice(&raw[pairs_start..])
             .map_err(|_| DataError::CorruptSection(kind::BIGR))?;
         if pairs.len() != pair_count {
@@ -447,16 +450,22 @@ impl<'a> DataView<'a> {
             return Err(DataError::CorruptSection(kind::DIAC));
         }
         let count = u32_at(raw, 0) as usize;
-        let headers_bytes_len = count * std::mem::size_of::<DiacHeader>();
-        if 8 + headers_bytes_len + 8 > raw.len() {
+        let headers_bytes_len = count
+            .checked_mul(std::mem::size_of::<DiacHeader>())
+            .ok_or(DataError::CorruptSection(kind::DIAC))?;
+        let variants_header_off = 8usize
+            .checked_add(headers_bytes_len)
+            .ok_or(DataError::CorruptSection(kind::DIAC))?;
+        let variants_start = variants_header_off
+            .checked_add(8)
+            .ok_or(DataError::CorruptSection(kind::DIAC))?;
+        if variants_start > raw.len() {
             return Err(DataError::CorruptSection(kind::DIAC));
         }
-        let headers: &[DiacHeader] = bytemuck::try_cast_slice(&raw[8..8 + headers_bytes_len])
+        let headers: &[DiacHeader] = bytemuck::try_cast_slice(&raw[8..variants_header_off])
             .map_err(|_| DataError::CorruptSection(kind::DIAC))?;
 
-        let variants_header_off = 8 + headers_bytes_len;
         let total_variants = u32_at(raw, variants_header_off) as usize;
-        let variants_start = variants_header_off + 8;
         let variants: &[DiacVariant] = bytemuck::try_cast_slice(&raw[variants_start..])
             .map_err(|_| DataError::CorruptSection(kind::DIAC))?;
         if variants.len() != total_variants {
@@ -477,7 +486,14 @@ pub struct DataFile {
 impl DataFile {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, std::io::Error> {
         let file = std::fs::File::open(path)?;
-        // SAFETY: File is opened read-only and mapped read-only for zero-copy inspection.
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "model path is not a regular file",
+            ));
+        }
+        // SAFETY: File is a regular file opened read-only. Callers must ensure the model file is
+        // not modified or truncated concurrently while this `DataFile` remains alive.
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
         Ok(Self { mmap })
     }
@@ -656,10 +672,12 @@ impl StringPool {
     /// Add a string and return its byte offset in the STRS buffer.
     pub fn add(&mut self, s: &str) -> u32 {
         let offset = self.bytes.len() as u32;
-        let s_bytes = s.as_bytes();
-        let len = s_bytes.len().min(255) as u8;
-        self.bytes.push(len);
-        self.bytes.extend_from_slice(&s_bytes[..len as usize]);
+        let mut len = s.len().min(255);
+        while len > 0 && !s.is_char_boundary(len) {
+            len -= 1;
+        }
+        self.bytes.push(len as u8);
+        self.bytes.extend_from_slice(&s.as_bytes()[..len]);
         offset
     }
 

@@ -14,32 +14,44 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EVAL="$ROOT/build/rust/release/kanmli-eval"
 WORDS="$ROOT/data/default-words.tsv"
-(cd "$ROOT/core" && CARGO_TARGET_DIR="$ROOT/build/rust" cargo build -q --release --locked --bin kanmli-eval)
+TOOLCHAIN="${KANMLI_TOOLCHAIN:-}"
+CARGO=(cargo)
+[ -n "$TOOLCHAIN" ] && CARGO+=("$TOOLCHAIN")
+(cd "$ROOT/core" && CARGO_TARGET_DIR="$ROOT/build/rust" "${CARGO[@]}" build -q --release --locked --bin kanmli-eval)
 run() { "$EVAL" "$@" --words "$WORDS" --model "$ROOT/models/type3arabi.dat"; }
 row() {   # list, dialect, label, extra args
   local line; line=$(run "$1" --dialect "$2" "${@:4}" | tail -1)
   echo "| $3 | $2 |$(echo "$line" | cut -d'|' -f3)|$(echo "$line" | cut -d'|' -f4)|$(echo "$line" | cut -d'|' -f5)|"
 }
-if [ $# -gt 0 ] && [ -f "$1" ]; then
+if [ $# -gt 0 ] && [ "$1" != "--dialects" ] && [[ "$1" != -* ]]; then
+  [ -f "$1" ] || { echo "no such list file: $1" >&2; exit 1; }
   FILE="$1"; shift
   if [[ " $* " == *" --dialect "* ]]; then run "$FILE" --misses "$@"; exit; fi
   for d in darija standard; do run "$FILE" --dialect "$d" --misses "$@"; echo; done
   exit
 fi
-echo "| list | dialect | n | first choice | in first 3 |"
+K_LABEL="3"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--k" ]; then K_LABEL="$arg"; fi
+  prev="$arg"
+done
+echo "| list | dialect | n | first choice | in first $K_LABEL |"
 echo "|---|---|---|---|---|"
 if [ "${1:-}" = "--dialects" ]; then
   shift
   UP="$ROOT/vendor/type3arabi-1.1.5/data/eval"
-  cat "$UP/smoke.tsv" "$UP/everyday.tsv" > "$ROOT/build/upstream-eval.tsv"
+  mkdir -p "$ROOT/build"
+  UP_TMP="$(mktemp "$ROOT/build/upstream-eval.XXXXXX.tsv")"
+  trap 'rm -f "$UP_TMP"' EXIT
+  cat "$UP/smoke.tsv" "$UP/everyday.tsv" > "$UP_TMP"
   for pair in EGY:egyptian LEV:levantine GLF:gulf IRQ:iraqi MAG:darija MSA:standard; do
     code="${pair%%:*}"; d="${pair##*:}"
-    row "$ROOT/build/upstream-eval.tsv" "$d" "upstream $code rows" --rows "$code" "$@"
+    row "$UP_TMP" "$d" "upstream $code rows" --rows "$code" "$@"
   done
   for d in darija standard egyptian levantine gulf iraqi auto; do
-    row "$ROOT/build/upstream-eval.tsv" "$d" "upstream rows for every dialect (*)" --rows "*" "$@"
+    row "$UP_TMP" "$d" "upstream rows for every dialect (*)" --rows "*" "$@"
   done
-  rm -f "$ROOT/build/upstream-eval.tsv"
   exit
 fi
 for list in darija-182 standard-arabic-59 darija-dev-60; do

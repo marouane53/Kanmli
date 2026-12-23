@@ -2,8 +2,13 @@
 //! got right. Numbers only, never words: `score.tsv` in the user folder, one line per day.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const COMMITTED: usize = 0;
 /// The first suggestion was kept (a plain Space that was not corrected, or an explicit pick of it).
@@ -26,8 +31,10 @@ pub struct Score {
     path: Option<PathBuf>,
     /// Seconds east of UTC, for the local date.
     offset: i64,
-    /// Counts not written yet, by day number (days since 1970-01-01, local).
-    pending: BTreeMap<i64, Counts>,
+    /// Cached contents of `score.tsv`, loaded lazily on first read/save.
+    saved: Option<BTreeMap<i64, Counts>>,
+    /// Signed count deltas not written yet, by day number (days since 1970-01-01, local).
+    pending: BTreeMap<i64, [i32; 4]>,
     unsaved: u32,
 }
 
@@ -58,10 +65,14 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 fn parse_day(s: &str) -> Option<i64> {
     let mut it = s.split('-');
-    let y = it.next()?.parse().ok()?;
-    let m = it.next()?.parse().ok().filter(|m| (1..=12).contains(m))?;
-    let d = it.next()?.parse().ok().filter(|d| (1..=31).contains(d))?;
-    Some(days_from_civil(y, m, d))
+    let y: i64 = it.next()?.parse().ok().filter(|y| (1970..=9999).contains(y))?;
+    let m: u32 = it.next()?.parse().ok().filter(|m| (1..=12).contains(m))?;
+    let d: u32 = it.next()?.parse().ok().filter(|d| (1..=31).contains(d))?;
+    if it.next().is_some() {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    (civil_from_days(days) == (y, m, d)).then_some(days)
 }
 
 fn day_text(day: i64) -> String {
@@ -101,17 +112,32 @@ impl Score {
 
     pub fn add_on(&mut self, day: i64, what: usize) {
         if what < 4 {
-            self.pending.entry(day).or_default()[what] += 1;
-            self.unsaved += 1;
+            let e = self.pending.entry(day).or_default();
+            e[what] = e[what].saturating_add(1);
+            self.unsaved = self.unsaved.saturating_add(1);
             if self.unsaved >= SAVE_EVERY {
                 let _ = self.save();
             }
         }
     }
 
-    fn read(&self) -> BTreeMap<i64, Counts> {
+    /// Record a negative delta for today so decrements persist across `save()` and clamp per day.
+    pub fn undo(&mut self, what: usize) {
+        if what >= 4 {
+            return;
+        }
+        let day = self.today();
+        let e = self.pending.entry(day).or_default();
+        e[what] = e[what].saturating_sub(1);
+        self.unsaved = self.unsaved.saturating_add(1);
+        if self.unsaved >= SAVE_EVERY {
+            let _ = self.save();
+        }
+    }
+
+    fn read_from_disk(path: &Path) -> BTreeMap<i64, Counts> {
         let mut m = BTreeMap::new();
-        let Some(text) = self.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) else {
+        let Some(text) = std::fs::read_to_string(path).ok() else {
             return m;
         };
         for line in text.lines().filter(|l| !l.starts_with('#')) {
@@ -129,20 +155,30 @@ impl Score {
         m
     }
 
-    /// Add the pending counts to the file.
+    fn saved_map(&self) -> BTreeMap<i64, Counts> {
+        if let Some(ref s) = self.saved {
+            return s.clone();
+        }
+        self.path.as_deref().map(Self::read_from_disk).unwrap_or_default()
+    }
+
+    /// Add the pending counts to the file (only clears `pending` once the rename succeeds).
     pub fn save(&mut self) -> std::io::Result<()> {
-        self.unsaved = 0;
         let Some(path) = self.path.clone() else {
+            self.pending.clear();
+            self.unsaved = 0;
             return Ok(());
         };
-        if self.pending.is_empty() {
+        if self.pending.is_empty() || self.pending.values().all(|c| *c == [0; 4]) {
+            self.pending.clear();
+            self.unsaved = 0;
             return Ok(());
         }
-        let mut all = self.read();
-        for (day, c) in std::mem::take(&mut self.pending) {
+        let mut all = Self::read_from_disk(&path);
+        for (&day, &c) in &self.pending {
             let e = all.entry(day).or_default();
             for i in 0..4 {
-                e[i] = e[i].saturating_add(c[i]);
+                e[i] = e[i].saturating_add_signed(c[i]);
             }
         }
         let oldest = self.today() - KEEP_DAYS;
@@ -153,17 +189,53 @@ impl Score {
         for (day, c) in all.range(oldest..) {
             out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", day_text(*day), c[0], c[1], c[2], c[3]));
         }
-        let tmp = path.with_extension("tsv.tmp");
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(tmp, path)
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tsv.{}.{seq}.tmp", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let res = (|| -> std::io::Result<()> {
+            let mut f = opts.open(&tmp)?;
+            f.write_all(out.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        self.pending.clear();
+        self.unsaved = 0;
+        self.saved = Some(all);
+        Ok(())
     }
 
-    /// Totals over the last `days` days (today included), saved and pending.
-    pub fn totals(&self, days: i64) -> Counts {
+    /// Totals over the last `days` days (today included), saved (cached) and pending.
+    pub fn totals(&mut self, days: i64) -> Counts {
+        if self.saved.is_none() {
+            self.saved = Some(self.saved_map());
+        }
         let from = self.today() - days.max(1) + 1;
         let mut t = [0u32; 4];
-        let saved = self.read();
-        for c in saved.range(from..).map(|(_, c)| c).chain(self.pending.range(from..).map(|(_, c)| c)) {
+        let Some(saved) = self.saved.as_ref() else {
+            return [0; 4];
+        };
+        let mut merged: BTreeMap<i64, Counts> = saved.range(from..).map(|(&d, &c)| (d, c)).collect();
+        for (&d, &delta) in self.pending.range(from..) {
+            let e = merged.entry(d).or_default();
+            for i in 0..4 {
+                e[i] = e[i].saturating_add_signed(delta[i]);
+            }
+        }
+        for c in merged.values() {
             for i in 0..4 {
                 t[i] = t[i].saturating_add(c[i]);
             }
@@ -184,6 +256,9 @@ mod tests {
         assert_eq!(day_text(days_from_civil(2000, 3, 1)), "2000-03-01");
         assert_eq!(parse_day("2026-12-11"), Some(days_from_civil(2026, 12, 11)));
         assert_eq!(parse_day("2026-13-01"), None);
+        assert_eq!(parse_day("2026-02-31"), None);
+        assert_eq!(parse_day("9999999999999999999-01-01"), None);
+        assert_eq!(parse_day("2026-12-11-extra"), None);
     }
 
     #[test]
@@ -204,8 +279,37 @@ mod tests {
         assert_eq!(s.totals(30), [4, 2, 0, 0]);
         let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
         assert!(text.lines().filter(|l| !l.starts_with('#')).all(|l| l.split('\t').count() == 5));
-        let s2 = Score::new(Some(&dir));
+        let mut s2 = Score::new(Some(&dir));
         assert_eq!(s2.totals(7), [3, 1, 0, 0]); // the pending count was not saved yet
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_persists_after_save_and_clamps_per_day() {
+        let dir = std::env::temp_dir().join(format!("kanmli-score-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Score::new(Some(&dir));
+        let today = s.today();
+        s.add_on(today - 1, KEPT);
+        s.add_on(today, COMMITTED);
+        s.add_on(today, KEPT);
+        s.save().unwrap();
+
+        // Undo after save must survive the next save() and reload from disk.
+        s.undo(KEPT);
+        assert_eq!(s.totals(7), [1, 1, 0, 0]);
+        s.save().unwrap();
+        let mut s2 = Score::new(Some(&dir));
+        assert_eq!(s2.totals(7), [1, 1, 0, 0]);
+
+        // Extra undo on today clamps today at 0 without borrowing from yesterday.
+        s.undo(KEPT);
+        s.undo(KEPT);
+        assert_eq!(s.totals(7), [1, 1, 0, 0]);
+        s.save().unwrap();
+        let mut s3 = Score::new(Some(&dir));
+        assert_eq!(s3.totals(7), [1, 1, 0, 0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

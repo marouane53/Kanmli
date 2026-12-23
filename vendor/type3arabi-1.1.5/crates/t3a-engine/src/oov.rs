@@ -85,11 +85,20 @@ pub(crate) fn rules_for(
     let k = chunk.len();
     let half = k / 2;
     let doubled = k.is_multiple_of(2) && k >= 2 && chunk[..half] == chunk[half..];
-    // Kanmli: override rows list the plain doubled reading themselves.
-    if doubled && !seed.has_override(chunk, pos) && chunk[..half].iter().all(|&c| !is_vowel_sym(c) && c != '\'') {
+    // Kanmli: override rows list the plain doubled reading themselves for the dialects they cover.
+    let has_ov = seed.has_override(chunk, pos);
+    if doubled && chunk[..half].iter().all(|&c| !is_vowel_sym(c) && c != '\'') {
+        let mut gem_pi = *pi;
+        if has_ov {
+            for d in crate::dialect::ALL {
+                if seed.override_covers(chunk, pos, d) {
+                    gem_pi[d as usize] = 0.0;
+                }
+            }
+        }
         let single = &chunk[..half];
-        if half == 1 || seed.has_chunk(single) {
-            for r in seed.effective(single, pos, pi) {
+        if gem_pi.iter().any(|&w| w > 0.0) && (half == 1 || seed.has_chunk(single)) {
+            for r in seed.effective(single, pos, &gem_pi) {
                 if r.arabic.len() == 1 && r.flags & F_VOWEL == 0 {
                     rules.push(EffRule {
                         arabic: r.arabic,
@@ -135,7 +144,7 @@ pub fn search(
     if n == 0 {
         return Vec::new();
     }
-    let beam = params.beam_oov * 2;
+    let beam = params.beam_oov.saturating_mul(2);
     let max_chunk = seed.max_chunk_len().max(2).max(sc.max_letter_len());
     let mut cache: HashMap<(usize, usize), Vec<EffRule>> = HashMap::new();
     let mut cols: Vec<Vec<Hyp>> = vec![Vec::new(); n + 1];
