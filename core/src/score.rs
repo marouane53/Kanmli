@@ -147,7 +147,7 @@ impl Score {
             return Ok(());
         }
         let mut all = self.read();
-        for (day, c) in std::mem::take(&mut self.pending) {
+        for (&day, c) in &self.pending {
             let e = all.entry(day).or_default();
             for i in 0..4 {
                 e[i] = (i64::from(e[i]) + c[i]).clamp(0, i64::from(u32::MAX)) as u32;
@@ -161,9 +161,9 @@ impl Score {
         for (day, c) in all.range(oldest..) {
             out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", day_text(*day), c[0], c[1], c[2], c[3]));
         }
-        let tmp = path.with_extension("tsv.tmp");
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(tmp, path)
+        crate::write_atomic(&path, &out)?;
+        self.pending.clear();
+        Ok(())
     }
 
     /// Totals over the last `days` days (today included), saved and pending.
@@ -192,6 +192,20 @@ mod tests {
         assert_eq!(day_text(days_from_civil(2000, 3, 1)), "2000-03-01");
         assert_eq!(parse_day("2026-12-11"), Some(days_from_civil(2026, 12, 11)));
         assert_eq!(parse_day("2026-13-01"), None);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_counts_for_retry() {
+        let dir = std::env::temp_dir().join(format!("kanmli-score-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut score = Score::new(Some(&dir));
+        score.add(COMMITTED);
+        assert!(score.save().is_err());
+        assert_eq!(score.totals(1), [1, 0, 0, 0]);
+        std::fs::create_dir_all(&dir).unwrap();
+        score.save().unwrap();
+        assert_eq!(Score::new(Some(&dir)).totals(1), [1, 0, 0, 0]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

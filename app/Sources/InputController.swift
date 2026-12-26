@@ -182,12 +182,14 @@ final class KanmliInputController: IMKInputController {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = "Forget everything Kanmli learned?"
-        a.informativeText = "Your corrections and preferred words are deleted from this Mac. This cannot be undone. The base and the default word list stay."
+        a.informativeText = "This clears your active learning. Existing backups, saved profiles, the base and the default word list stay."
         a.addButton(withTitle: "Forget Everything")
         a.addButton(withTitle: "Cancel")
         a.alertStyle = .warning
         a.window.appearance = NSAppearance(named: .aqua)
-        if a.runModal() == .alertFirstButtonReturn { Engine.shared.forget() }
+        if a.runModal() == .alertFirstButtonReturn && !Engine.shared.forget() {
+            _ = alert("Couldn’t confirm the reset", "Some learning may remain on disk. Check that the user folder is writable and try again.")
+        }
     }
 
     /// The most recent things Kanmli learned, with a way to remove one.
@@ -212,7 +214,9 @@ final class KanmliInputController: IMKInputController {
         a.addButton(withTitle: "Forget This One")
         if a.runModal() == .alertSecondButtonReturn {
             let it = items[popup.indexOfSelectedItem]
-            Engine.shared.forgetItem(latin: it.latin, word: it.raw ? "" : it.word)
+            if !Engine.shared.forgetItem(latin: it.latin, word: it.raw ? "" : it.word) {
+                _ = alert("Couldn’t confirm the removal", "The word may return after restarting Kanmli. Check the user folder and try again.")
+            }
         }
     }
 

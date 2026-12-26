@@ -35,12 +35,18 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 /// Repeats per learned choice when a compacted model is exported (`MemoryUser::to_records`).
 const EXPORT_MAX_REPEAT: u32 = 16;
 
+// A receipt travels through the same FIFO as appends, even across a journal compaction.
+enum WriterCmd {
+    Record(JournalRecord),
+    Flush(Sender<bool>),
+}
+
 /// Persistent user store managing learning, journal append, and cross-process tailing.
 pub struct UserStore {
     dir: PathBuf,
     read_only: bool,
     model: Arc<RwLock<MemoryUser>>,
-    tx: Option<Sender<JournalRecord>>,
+    tx: Option<Sender<WriterCmd>>,
     /// Journal bytes already applied to `model`.
     last_journal_offset: Arc<AtomicU64>,
     /// Offsets of records this process appended (already applied in memory when committed), skipped
@@ -134,14 +140,16 @@ fn load_all(dir: &Path) -> (MemoryUser, u64) {
 
 fn load_all_with(dir: &Path, legacy_weak: bool) -> (MemoryUser, u64) {
     let journal = std::fs::read(dir.join(JOURNAL)).unwrap_or_default();
+    let snapshot = std::fs::read(dir.join(SNAPSHOT)).ok();
+    replay_store(&journal, snapshot.as_deref(), legacy_weak)
+}
+
+fn replay_store(journal: &[u8], snapshot: Option<&[u8]>, legacy_weak: bool) -> (MemoryUser, u64) {
     let aligned = journal.len() / RECORD_SIZE * RECORD_SIZE;
-    let (mut user, start) = match std::fs::read(dir.join(SNAPSHOT))
-        .ok()
-        .and_then(|b| MemoryUser::decode_snapshot(&b))
-    {
+    let (mut user, start) = match snapshot.and_then(MemoryUser::decode_snapshot) {
         Some((u, mark)) => {
             let still_there = mark.consumed as usize <= aligned
-                && SnapshotMark::prefix_of(&journal, mark.consumed) == mark.prefix_hash;
+                && SnapshotMark::prefix_of(journal, mark.consumed) == mark.prefix_hash;
             (
                 u,
                 if still_there {
@@ -222,9 +230,16 @@ fn compact_with(dir: &Path, legacy_weak: bool) -> std::io::Result<bool> {
     let Some(_lock) = LockFile::acquire(dir) else {
         return Ok(false);
     };
-    let journal = std::fs::read(dir.join(JOURNAL)).unwrap_or_default();
+    // Never overwrite a store we could not read. Replay the exact same bytes that
+    // the snapshot mark will cover, even if another writer appends during compaction.
+    let read = |name: &str| match std::fs::read(dir.join(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
+    };
+    let journal = read(JOURNAL)?;
+    let snapshot = read(SNAPSHOT)?;
     let aligned = journal.len() / RECORD_SIZE * RECORD_SIZE;
-    let (mut user, _) = load_all_with(dir, legacy_weak);
+    let (mut user, _) = replay_store(&journal, Some(&snapshot), legacy_weak);
     user.evict(MAX_KEYS);
     let mark = SnapshotMark {
         consumed: aligned as u64,
@@ -232,7 +247,7 @@ fn compact_with(dir: &Path, legacy_weak: bool) -> std::io::Result<bool> {
     };
     replace_file(dir, SNAPSHOT, &user.encode_snapshot(mark))?;
     // Records appended after our read (writers that passed `wait_for_compaction` just before the lock).
-    let now = std::fs::read(dir.join(JOURNAL)).unwrap_or_default();
+    let now = read(JOURNAL)?;
     let tail_end = now.len() / RECORD_SIZE * RECORD_SIZE;
     let tail = now.get(aligned..tail_end).unwrap_or(&[]);
     replace_file(dir, JOURNAL, tail)?;
@@ -260,32 +275,64 @@ impl UserStore {
 
         // Background writer thread if writable (R4: the store itself is opened lazily).
         let tx = if !read_only {
-            let (sender, receiver) = channel::<JournalRecord>();
+            let (sender, receiver) = channel::<WriterCmd>();
             let dir2 = dir.to_path_buf();
             let own2 = Arc::clone(&own);
             std::thread::Builder::new()
                 .name("t3a-user-writer".into())
                 .spawn(move || {
                     let j_path = dir2.join(JOURNAL);
-                    while let Ok(rec) = receiver.recv() {
+                    let mut failed = false;
+                    let mut dirty = false;
+                    while let Ok(cmd) = receiver.recv() {
+                        let rec = match cmd {
+                            WriterCmd::Record(rec) => rec,
+                            WriterCmd::Flush(reply) => {
+                                // A timeout or a dropped receiver must not hide a failed append.
+                                if dirty {
+                                    dirty = OpenOptions::new()
+                                        .append(true)
+                                        .open(&j_path)
+                                        .and_then(|f| f.sync_data())
+                                        .is_err();
+                                }
+                                let _ = reply.send(!failed && !dirty);
+                                continue;
+                            }
+                        };
                         wait_for_compaction(&dir2);
                         let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&j_path)
                         else {
+                            failed = true;
                             continue;
                         };
-                        if f.write_all(&rec.to_bytes()).is_err() {
+                        if f.write_all(&rec.to_bytes())
+                            .and_then(|_| f.flush())
+                            .is_err()
+                        {
+                            failed = true;
                             continue;
                         }
-                        let _ = f.flush();
-                        // An append lands at the end of the file: our handle's position is its end.
-                        if let Ok(end) = f.stream_position() {
-                            if let Ok(mut o) = own2.lock() {
-                                o.push(end.saturating_sub(RECORD_SIZE as u64));
-                            }
-                            if end > COMPACT_AT_BYTES {
-                                drop(f);
-                                let _ = compact_with(&dir2, legacy_weak);
-                            }
+                        dirty = true;
+                        let Ok(end) = f.stream_position() else {
+                            failed = true;
+                            continue;
+                        };
+                        if let Ok(mut o) = own2.lock() {
+                            o.push(end.saturating_sub(RECORD_SIZE as u64));
+                        }
+                        if rec.kind == KIND_WIPE {
+                            // Persist a reset before rewriting either file. Even a failed cleanup
+                            // then replays to an empty model. Only a new wipe supersedes lost writes.
+                            let persisted = f.sync_data().is_ok();
+                            drop(f);
+                            failed =
+                                !persisted || !matches!(compact_with(&dir2, legacy_weak), Ok(true));
+                            dirty = !persisted;
+                        } else if end > COMPACT_AT_BYTES {
+                            drop(f);
+                            // A deferred compaction still leaves an append-only journal to sync.
+                            dirty = !matches!(compact_with(&dir2, legacy_weak), Ok(true));
                         }
                     }
                 })
@@ -309,6 +356,14 @@ impl UserStore {
         })
     }
 
+    /// Wait for this writer's earlier records, independent of other writers and journal length.
+    /// Returns false on timeout, disconnection, incomplete wipe or unsaved learning.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let Some(tx) = &self.tx else { return true };
+        let (reply, result) = channel();
+        tx.send(WriterCmd::Flush(reply)).is_ok() && result.recv_timeout(timeout).unwrap_or(false)
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
@@ -320,6 +375,12 @@ impl UserStore {
     /// Tail the journal to pick up commits from other processes (docs/03 §9.4). A new snapshot (someone
     /// compacted) or a shorter journal means a full reload.
     pub fn sync(&self) {
+        self.sync_changed();
+    }
+
+    /// Like sync, reporting whether a reload or a foreign record may have changed the model.
+    pub fn sync_changed(&self) -> bool {
+        let mut changed = false;
         let journal_path = self.dir.join(JOURNAL);
         let current_len = std::fs::metadata(&journal_path).map_or(0, |m| m.len());
         let prev_offset = self.last_journal_offset.load(Ordering::Acquire);
@@ -342,18 +403,18 @@ impl UserStore {
                 let len_now = std::fs::metadata(&journal_path).map_or(0, |m| m.len());
                 o.retain(|&p| p >= offset && p < len_now);
             }
-            return;
+            return true;
         }
         if current_len >= prev_offset + RECORD_SIZE as u64 {
             let Ok(mut f) = File::open(&journal_path) else {
-                return;
+                return false;
             };
             if f.seek(SeekFrom::Start(prev_offset)).is_err() {
-                return;
+                return false;
             }
             let mut buf = Vec::new();
             if f.read_to_end(&mut buf).is_err() {
-                return;
+                return false;
             }
             let whole = buf.len() / RECORD_SIZE * RECORD_SIZE;
             let mut own = self.own.lock().ok();
@@ -370,12 +431,14 @@ impl UserStore {
                     rec.copy_from_slice(chunk);
                     if let Some(rec) = JournalRecord::from_bytes(&rec) {
                         apply(&rec, &mut user);
+                        changed = true;
                     }
                 }
             }
             self.last_journal_offset
                 .store(prev_offset + whole as u64, Ordering::Release);
         }
+        changed
     }
 
     /// Record a commit (docs/03 §9.3).
@@ -392,7 +455,7 @@ impl UserStore {
                 JournalRecord::new(KIND_CHOOSE, ts, key, &crate::arabic::strip_marks(word))
             });
             if let Some(rec) = rec {
-                let _ = tx.send(rec);
+                let _ = tx.send(WriterCmd::Record(rec));
             }
             if rank > 0 && navigated {
                 if let Some(t) = top {
@@ -403,7 +466,7 @@ impl UserStore {
                             key,
                             &crate::arabic::strip_marks(t),
                         ) {
-                            let _ = tx.send(rec);
+                            let _ = tx.send(WriterCmd::Record(rec));
                         }
                     }
                 }
@@ -459,7 +522,7 @@ impl UserStore {
                 apply(rec, &mut user);
             }
             if let Some(ref tx) = self.tx {
-                let _ = tx.send(*rec);
+                let _ = tx.send(WriterCmd::Record(*rec));
             }
             n += 1;
         }
@@ -469,11 +532,10 @@ impl UserStore {
     fn send(&self, kind: u8, key: &str, word: &str) {
         if let Some(ref tx) = self.tx {
             let ts = current_timestamp();
-            let rec = JournalRecord::new(kind, ts, key, word).or_else(|| {
-                JournalRecord::new(kind, ts, key, &crate::arabic::strip_marks(word))
-            });
+            let rec = JournalRecord::new(kind, ts, key, word)
+                .or_else(|| JournalRecord::new(kind, ts, key, &crate::arabic::strip_marks(word)));
             if let Some(rec) = rec {
-                let _ = tx.send(rec);
+                let _ = tx.send(WriterCmd::Record(rec));
             }
         }
     }
@@ -538,7 +600,9 @@ impl UserStore {
 
     /// Kanmli: the `n` most recent choices (key, word), newest first.
     pub fn recent(&self, n: usize) -> Vec<(String, String)> {
-        self.model.read().map_or_else(|_| Vec::new(), |m| m.recent(n))
+        self.model
+            .read()
+            .map_or_else(|_| Vec::new(), |m| m.recent(n))
     }
 
     /// Kanmli: the words the user rejected under `key`.
@@ -563,7 +627,7 @@ impl UserStore {
         if let Some(ref tx) = self.tx {
             let ts = current_timestamp();
             if let Some(rec) = JournalRecord::new(KIND_WIPE, ts, "", "") {
-                let _ = tx.send(rec);
+                let _ = tx.send(WriterCmd::Record(rec));
             }
         }
     }
@@ -609,7 +673,9 @@ impl UserStore {
             layers[n] = l;
             n += 1;
         }
-        Some(f(&Layered { layers: &layers[..n] }))
+        Some(f(&Layered {
+            layers: &layers[..n],
+        }))
     }
 }
 
@@ -639,8 +705,7 @@ mod tests {
         assert!(store.usr("7abibi", "حبيبي") > 0.0);
         assert_eq!(store.sticky("7abibi"), Some("حبيبي".to_string()));
 
-        // Let writer thread process
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(store.flush(Duration::from_secs(5)));
 
         // Reopen store from disk
         let store2 = UserStore::open(&temp, false).unwrap();
@@ -661,7 +726,7 @@ mod tests {
         src.record("aghati", "أغاتي", 0, false, None); // U+0623 U+063A U+0627 U+062A U+064A
         src.wipe();
         src.record("shloonak", "شلونك", 1, true, Some("شلوونك"));
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(src.flush(Duration::from_secs(10)));
         let file = src.export(Some("[dialect]\nprofile = \"auto\"\n")).unwrap();
         drop(src);
 
@@ -672,7 +737,7 @@ mod tests {
         assert_eq!(dst.import(&parsed, true).unwrap(), 2);
         assert_eq!(dst.sticky("shloonak").as_deref(), Some("شلونك"));
         assert!(dst.sticky("other").is_none()); // replace mode forgot the old learning
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(dst.flush(Duration::from_secs(10)));
         drop(dst);
         // Persisted through the journal: a fresh reader sees the imported choice.
         let reopened = UserStore::open(&b, true).unwrap();
@@ -689,7 +754,7 @@ mod tests {
         let store = UserStore::open(&temp, false).unwrap();
         // User navigated to rank 2 (raw Latin) past the rank-1 word.
         store.record("hello", crate::user::RAW_LATIN, 2, true, Some("هله"));
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(store.flush(Duration::from_secs(10)));
         drop(store);
 
         let reopened = UserStore::open(&temp, true).unwrap();
@@ -709,10 +774,6 @@ mod tests {
         d
     }
 
-    fn wait_for_writer() {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    }
-
     /// docs/03 §9.4: past 256 KB the journal is merged into the snapshot and truncated; nothing learned
     /// is lost, and a fresh reader (another app starting) sees the same choices.
     #[test]
@@ -724,7 +785,7 @@ mod tests {
             store.record(&format!("w{}", i % 300), "كلمة", 0, false, None); // U+0643 U+0644 U+0645 U+0629
         }
         store.record("7abibi", "حبيبي", 0, false, None); // U+062D U+0628 U+064A U+0628 U+064A
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(store.flush(Duration::from_secs(10)));
         let journal = std::fs::metadata(dir.join(JOURNAL)).unwrap().len();
         assert!(
             journal < COMPACT_AT_BYTES,
@@ -800,8 +861,13 @@ mod tests {
         words.record("lila", "ليلة", 0, false, None); // U+0644 U+064A U+0644 U+0629
         store.set_defaults(Some(words));
         store.wipe();
+        assert!(store.flush(Duration::from_secs(5)));
         assert_eq!(store.sticky("9dim").as_deref(), Some("قديم"));
-        assert_eq!(store.sticky("lila").as_deref(), Some("ليلة"), "Kanmli: default words survive a wipe");
+        assert_eq!(
+            store.sticky("lila").as_deref(),
+            Some("ليلة"),
+            "Kanmli: default words survive a wipe"
+        );
         // A year-old journal big enough to be compacted.
         let year_ago = current_timestamp().saturating_sub(366 * 24 * 3600);
         let mut journal = Vec::new();
@@ -829,14 +895,60 @@ mod tests {
     /// Two apps learning at the same time: each sees the other's commits exactly once, whatever the
     /// interleaving of their appends (a store used to assume its own record sat at its read offset).
     #[test]
+    fn compaction_aborts_on_a_read_error() {
+        let dir = fresh("unreadable");
+        std::fs::create_dir_all(dir.join(JOURNAL)).unwrap();
+        assert!(compact(&dir).is_err());
+        assert!(!dir.join(SNAPSHOT).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn flush_reports_failed_writes_until_a_successful_wipe() {
+        let dir = fresh("failed-append");
+        let store = UserStore::open(&dir, false).unwrap();
+        let journal = dir.join(JOURNAL);
+        std::fs::create_dir(&journal).unwrap();
+        store.record_weak("key", "word");
+        assert!(!store.flush(Duration::from_secs(5)));
+        std::fs::remove_dir(&journal).unwrap();
+        store.record_weak("next", "word");
+        assert!(!store.flush(Duration::from_secs(5)));
+        store.wipe();
+        assert!(store.flush(Duration::from_secs(5)));
+        assert!(load_all(&dir).0.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_wipe_cleanup_keeps_a_reset_record() {
+        let dir = fresh("failed-wipe");
+        let store = UserStore::open(&dir, false).unwrap();
+        store.record_confirm("key", "word", None);
+        assert!(store.flush(Duration::from_secs(5)));
+        // Prevent snapshot replacement even when the tests run as root.
+        let obstacle = dir.join(format!("{SNAPSHOT}.tmp"));
+        std::fs::create_dir(&obstacle).unwrap();
+        store.wipe();
+        assert!(!store.flush(Duration::from_secs(5)));
+        assert!(load_all(&dir).0.is_empty());
+        std::fs::remove_dir(&obstacle).unwrap();
+        store.wipe();
+        assert!(store.flush(Duration::from_secs(5)));
+        assert_eq!(std::fs::metadata(dir.join(JOURNAL)).unwrap().len(), 0);
+        assert!(load_all(&dir).0.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn two_processes_see_each_others_commits_once() {
         let dir = fresh("two");
         let a = UserStore::open(&dir, false).unwrap();
         let b = UserStore::open(&dir, false).unwrap();
         b.record("ahlan", "أهلا", 0, false, None); // U+0623 U+0647 U+0644 U+0627
-        wait_for_writer();
+        assert!(b.flush(Duration::from_secs(5)));
         a.record("shukran", "شكرا", 0, false, None); // U+0634 U+0643 U+0631 U+0627
-        wait_for_writer();
+        assert!(a.flush(Duration::from_secs(5)));
         a.sync();
         b.sync();
         let single = {

@@ -4,6 +4,7 @@
 use super::*;
 use std::ffi::CString;
 use std::path::PathBuf;
+use std::time::Instant;
 
 fn model() -> Option<CString> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/type3arabi.dat");
@@ -259,6 +260,57 @@ fn learning_survives_close_and_reopen_and_forget_wipes_it() {
         assert_ne!(items(&j)[0], second, "forget survives reopen: {j}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flush_tracks_our_writer_through_compaction_and_skipped_records() {
+    let dir = tempdir("receipts");
+    let Some(h) = open(Some(&dir)) else { return };
+    for i in 0..1100 {
+        assert!(unsafe { kanmli_correct(h.0, cs(&format!("w{i}")).as_ptr(), cs("برد").as_ptr(), cs("بارد").as_ptr()) });
+    }
+    assert!(unsafe { kanmli_flush(h.0, 10000) });
+    assert!(dir.join("snapshot.t3u").is_file());
+    assert!(unsafe { kanmli_flush(h.0, 500) });
+    type_word(&h, "abcdefghijklmnopqrstuvwxyzabcdefghijk");
+    unsafe { kanmli_commit(h.0, 0, KANMLI_RAW) };
+    assert!(unsafe { kanmli_flush(h.0, 500) });
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    assert!(s(unsafe { kanmli_recent(h.0, 5) }).contains("بارد"));
+}
+
+#[test]
+fn failed_journal_writes_block_flush_and_export() {
+    let dir = tempdir("append-error");
+    let Some(h) = open(Some(&dir)) else { return };
+    std::fs::create_dir(dir.join("journal.t3j")).unwrap();
+    learn_second(&h, "salam");
+    assert!(!unsafe { kanmli_flush(h.0, 1000) });
+    let dest = dir.join("out.t3learn");
+    assert!(!unsafe { kanmli_export(h.0, cs(dest.to_str().unwrap()).as_ptr()) });
+    assert!(!dest.exists());
+    std::fs::remove_dir(dir.join("journal.t3j")).unwrap();
+    unsafe { kanmli_forget(h.0) };
+    assert!(unsafe { kanmli_flush(h.0, 1000) });
+}
+
+#[test]
+fn forget_reaches_an_already_open_handle_on_focus_and_in_the_menu() {
+    let dir = tempdir("two-handles");
+    let Some(a) = open(Some(&dir)) else { return };
+    let second = learn_second(&a, "salam");
+    assert!(unsafe { kanmli_flush(a.0, 2000) });
+    let b = open(Some(&dir)).unwrap();
+    let c = open(Some(&dir)).unwrap();
+    assert_eq!(top_for(&b, "salam"), second);
+    unsafe { kanmli_forget(a.0) };
+    assert!(unsafe { kanmli_flush(a.0, 2000) });
+    unsafe { kanmli_clear_context(b.0) };
+    assert_ne!(top_for(&b, "salam"), second);
+    assert_eq!(s(unsafe { kanmli_recent(c.0, 5) }), "[]");
+    let fresh = open(Some(&dir)).unwrap();
+    assert_eq!(s(unsafe { kanmli_recent(fresh.0, 5) }), "[]");
 }
 
 #[test]

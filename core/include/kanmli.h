@@ -26,6 +26,7 @@ void kanmli_clear_context(Kanmli *kn);
 void kanmli_set_dialect(Kanmli *kn, uint32_t dialect);
 uint32_t kanmli_dialect(Kanmli *kn);
 void kanmli_set_learning(Kanmli *kn, bool on);
+// Forget active learning. Check kanmli_flush afterwards to confirm journal and snapshot cleanup.
 void kanmli_forget(Kanmli *kn);
 bool kanmli_flush(Kanmli *kn, uint32_t timeout_ms);
 bool kanmli_export(Kanmli *kn, const char *path);

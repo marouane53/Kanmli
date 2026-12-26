@@ -286,10 +286,11 @@ final class Engine {
     func clearContext() { if let kn { kanmli_clear_context(kn) } }
     func setDialect(_ d: Dialect) { if let kn { kanmli_set_dialect(kn, d.rawValue) } }
     func setLearning(_ on: Bool) { if let kn { kanmli_set_learning(kn, on) } }
-    func forget() {
-        guard let kn else { return }
+    @discardableResult
+    func forget() -> Bool {
+        guard let kn else { return false }
         kanmli_forget(kn)
-        _ = kanmli_flush(kn, 1000)
+        return kanmli_flush(kn, 1000)
     }
     func flush() { if let kn { _ = kanmli_flush(kn, 500) } }
 
@@ -324,9 +325,11 @@ final class Engine {
         return (try? decoder.decode([LearnedItem].self, from: Data(bytes: p, count: strlen(p)))) ?? []
     }
 
-    func forgetItem(latin: String, word: String) {
-        guard let kn else { return }
+    @discardableResult
+    func forgetItem(latin: String, word: String) -> Bool {
+        guard let kn else { return false }
         latin.withCString { l in word.withCString { w in kanmli_forget_item(kn, l, w) } }
+        return kanmli_flush(kn, 1000)
     }
 
     // MARK: Writing profiles, base and score
