@@ -86,7 +86,10 @@ pub(crate) fn rules_for(
     let half = k / 2;
     let doubled = k.is_multiple_of(2) && k >= 2 && chunk[..half] == chunk[half..];
     // Kanmli: override rows list the plain doubled reading themselves.
-    if doubled && !seed.has_override(chunk, pos) && chunk[..half].iter().all(|&c| !is_vowel_sym(c) && c != '\'') {
+    if doubled
+        && !seed.has_override(chunk, pos)
+        && chunk[..half].iter().all(|&c| !is_vowel_sym(c) && c != '\'')
+    {
         let single = &chunk[..half];
         if half == 1 || seed.has_chunk(single) {
             for r in seed.effective(single, pos, pi) {

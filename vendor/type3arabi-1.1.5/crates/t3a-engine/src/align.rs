@@ -69,7 +69,8 @@ pub fn align(
         return None;
     }
     // best[i][j]: (score, back (i, j), step)
-    let mut best: Vec<Vec<Option<(f32, usize, usize, AlignStep)>>> = vec![vec![None; m + 1]; n + 1];
+    type BackPointer = (f32, usize, usize, AlignStep);
+    let mut best: Vec<Vec<Option<BackPointer>>> = vec![vec![None; m + 1]; n + 1];
     let mut reach = vec![vec![false; m + 1]; n + 1];
     reach[0][0] = true;
     let mut score = vec![vec![f32::NEG_INFINITY; m + 1]; n + 1];
@@ -218,7 +219,9 @@ mod tests {
         let (steps, _) = align(&seed, &p, &pi, "bared", "بارد").expect("alignment");
         let a: Vec<String> = steps.iter().map(|s| alphabet::decode(&s.arabic)).collect();
         assert_eq!(a.concat(), "بارد");
-        assert!(steps.iter().any(|s| s.latin == ['a'] && alphabet::decode(&s.arabic) == "ا"));
+        assert!(steps
+            .iter()
+            .any(|s| s.latin == ['a'] && alphabet::decode(&s.arabic) == "ا"));
         assert!(align(&seed, &p, &pi, "bared", "كتاب").is_none());
         // Hamza on alef is not encoded by Arabizi.
         assert!(align(&seed, &p, &pi, "ana", "أنا").is_some());
@@ -236,8 +239,16 @@ mod tests {
         }
         let a = alphabet::encode("ا").unwrap();
         let mut rules = vec![
-            EffRule { arabic: a.clone(), lp: 0.1f32.ln(), flags: 0 },
-            EffRule { arabic: Vec::new(), lp: 0.9f32.ln(), flags: 0 },
+            EffRule {
+                arabic: a.clone(),
+                lp: 0.1f32.ln(),
+                flags: 0,
+            },
+            EffRule {
+                arabic: Vec::new(),
+                lp: 0.9f32.ln(),
+                flags: 0,
+            },
         ];
         h.blend(&['a'], POS_M, &mut rules);
         let pa = rules[0].lp.exp();

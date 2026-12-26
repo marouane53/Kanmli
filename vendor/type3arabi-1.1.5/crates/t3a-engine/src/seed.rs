@@ -120,7 +120,8 @@ fn parse_rules(name: &str, tsv: &str) -> Result<Vec<RuleRow>, String> {
         let arabic = if c[1] == "ε" {
             Vec::new()
         } else {
-            alphabet::encode(c[1]).ok_or(format!("{name}:{line}: non-alphabet Arabic '{}'", c[1]))?
+            alphabet::encode(c[1])
+                .ok_or(format!("{name}:{line}: non-alphabet Arabic '{}'", c[1]))?
         };
         if arabic.len() > 3 {
             return Err(format!("{name}:{line}: Arabic chunk longer than 3"));
@@ -129,11 +130,21 @@ fn parse_rules(name: &str, tsv: &str) -> Result<Vec<RuleRow>, String> {
         if latin.is_empty() || latin.len() > 4 {
             return Err(format!("{name}:{line}: Latin chunk must be 1-4 symbols"));
         }
-        let weight: f32 = c[2].parse().map_err(|_| format!("{name}:{line}: bad weight"))?;
+        let weight: f32 = c[2]
+            .parse()
+            .map_err(|_| format!("{name}:{line}: bad weight"))?;
         let (pos, explicit_pos) = parse_pos(c[3]).map_err(|e| format!("{name}:{line}: {e}"))?;
         let dialects = dialect::parse_mask(c[4]).map_err(|e| format!("{name}:{line}: {e}"))?;
         let flags = parse_flags(c[5]).map_err(|e| format!("{name}:{line}: {e}"))?;
-        out.push(RuleRow { latin, arabic, weight, pos, explicit_pos, dialects, flags });
+        out.push(RuleRow {
+            latin,
+            arabic,
+            weight,
+            pos,
+            explicit_pos,
+            dialects,
+            flags,
+        });
     }
     Ok(out)
 }
@@ -146,8 +157,10 @@ impl SeedTables {
         vowel_marks: &str,
         region_priors: &str,
     ) -> Result<Self, String> {
-        let mut t = SeedTables::default();
-        t.rules = parse_rules("mappings.tsv", mappings)?;
+        let mut t = SeedTables {
+            rules: parse_rules("mappings.tsv", mappings)?,
+            ..SeedTables::default()
+        };
         for (line, c) in data_lines(phrases) {
             if c.len() < 4 {
                 return Err(format!("phrases.tsv:{line}: expected >= 4 columns"));
@@ -293,7 +306,11 @@ impl SeedTables {
         let overrides = self.overrides.clone();
         for o in &overrides {
             for r in self.rules.iter_mut() {
-                if r.latin == o.latin && r.dialects != 0 && r.dialects & o.dialects != 0 && r.pos & o.pos != 0 {
+                if r.latin == o.latin
+                    && r.dialects != 0
+                    && r.dialects & o.dialects != 0
+                    && r.pos & o.pos != 0
+                {
                     // Same chunk and dialect: give up the overridden positions.
                     r.pos &= !o.pos;
                     r.explicit_pos = true;
@@ -311,14 +328,19 @@ impl SeedTables {
             }
         }
         self.rules.retain(|r| r.pos != 0);
-        self.rules.extend(overrides.iter().map(|o| RuleRow { explicit_pos: true, ..o.clone() }));
+        self.rules.extend(overrides.iter().map(|o| RuleRow {
+            explicit_pos: true,
+            ..o.clone()
+        }));
         self.index();
     }
 
     /// Kanmli: true when an override row covers `chunk` at one of the positions in `pos`; the
     /// lexicon search then reads this table instead of the compiled rules for that chunk.
     pub fn has_override(&self, chunk: &[char], pos: u8) -> bool {
-        self.overrides.iter().any(|o| o.latin == chunk && o.pos & pos != 0)
+        self.overrides
+            .iter()
+            .any(|o| o.latin == chunk && o.pos & pos != 0)
     }
 
     /// Kanmli: true when an override row covers `chunk` at `pos` for dialect `d`.

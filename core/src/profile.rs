@@ -9,10 +9,10 @@
 //! File format (UTF-8 text, one entry per line, tab-separated; `#` lines are notes):
 //!
 //! ```text
-//! Kanmli writing profile	1
-//! name	My writing
-//! 9dim	قديم	chosen	2
-//! hello	-	latin	1
+//! Kanmli writing profile<TAB>1
+//! name<TAB>My writing
+//! 9dim<TAB>قديم<TAB>chosen<TAB>2
+//! hello<TAB>-<TAB>latin<TAB>1
 //! ```
 //!
 //! Columns: Latin spelling, Arabic word (`-` for `latin`; a name or set phrase of up to three words

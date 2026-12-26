@@ -354,12 +354,10 @@ fn export_then_import_into_a_fresh_store() {
 fn journal_kinds(dir: &Path) -> Vec<(u8, String, String)> {
     let bytes = std::fs::read(dir.join("journal.t3j")).unwrap_or_default();
     bytes
-        .chunks_exact(t3a_engine::journal::RECORD_SIZE)
-        .filter_map(|c| {
-            let mut b = [0u8; 128];
-            b.copy_from_slice(c);
-            t3a_engine::journal::JournalRecord::from_bytes(&b)
-        })
+        .as_chunks::<{ t3a_engine::journal::RECORD_SIZE }>()
+        .0
+        .iter()
+        .filter_map(t3a_engine::journal::JournalRecord::from_bytes)
         .map(|r| (r.kind, r.latin_str().unwrap_or("").to_string(), r.arabic_str().unwrap_or("").to_string()))
         .collect()
 }
