@@ -17,34 +17,77 @@ use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let val = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let files: Vec<&String> = {
-        let mut skip = false;
-        args.iter()
-            .filter(|a| {
-                if skip { skip = false; return false; }
-                if a.starts_with("--") { skip = !matches!(a.as_str(), "--misses"); return false; }
-                true
-            })
-            .collect()
-    };
+    let mut files: Vec<&str> = Vec::new();
+    let mut model_arg: Option<String> = None;
+    let mut dialect_arg: Option<String> = None;
+    let mut k_arg: Option<String> = None;
+    let mut rows: Option<String> = None;
+    let mut words_arg: Option<String> = None;
+    let mut pi_arg: Option<String> = None;
+    let mut params_arg: Option<String> = None;
+    let mut show_misses = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--misses" => show_misses = true,
+            "--model" | "--dialect" | "--profile" | "--k" | "--rows" | "--words" | "--pi" | "--params" => {
+                let flag = args[i].as_str();
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for {flag}");
+                    std::process::exit(2);
+                };
+                match flag {
+                    "--model" => model_arg = Some(val.clone()),
+                    "--dialect" | "--profile" => dialect_arg = Some(val.clone()),
+                    "--k" => k_arg = Some(val.clone()),
+                    "--rows" => rows = Some(val.clone()),
+                    "--words" => words_arg = Some(val.clone()),
+                    "--pi" => pi_arg = Some(val.clone()),
+                    "--params" => params_arg = Some(val.clone()),
+                    _ => {}
+                }
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                eprintln!("unknown option {other}");
+                std::process::exit(2);
+            }
+            file => files.push(file),
+        }
+        i += 1;
+    }
     if files.is_empty() {
         eprintln!("usage: kanmli-eval <list.tsv>... [--dialect darija|standard|egyptian|levantine|gulf|iraqi|auto] [--k 3] [--misses] [--rows CODE] [--words FILE] [--model path]");
         std::process::exit(2);
     }
-    let model = val("--model").map(PathBuf::from).unwrap_or_else(|| {
+    let model = model_arg.map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/type3arabi.dat")
     });
-    let k: usize = val("--k").and_then(|v| v.parse().ok()).unwrap_or(3);
-    let dialect = val("--dialect").or_else(|| val("--profile")).unwrap_or_else(|| "darija".into());
-    let rows = val("--rows");
-    let params = val("--params").map(|p| p.replace(';', "\n"));
+    let k: usize = match k_arg {
+        None => 3,
+        Some(v) => match v.parse::<usize>().ok().filter(|&n| n > 0) {
+            Some(n) => n,
+            None => {
+                eprintln!("invalid --k value: {v}");
+                std::process::exit(2);
+            }
+        },
+    };
+    let dialect = dialect_arg.unwrap_or_else(|| "darija".into());
+    let params = params_arg.map(|p| p.replace(';', "\n"));
     let Some(mut kn) = Kanmli::open_for_eval(&model, params.as_deref()) else {
         eprintln!("cannot load {}", model.display());
         std::process::exit(1);
     };
-    if let Some(w) = val("--words") {
-        let text = std::fs::read_to_string(&w).unwrap_or_else(|e| panic!("{w}: {e}"));
+    if let Some(w) = words_arg {
+        let text = std::fs::read_to_string(&w).unwrap_or_else(|e| {
+            eprintln!("{w}: {e}");
+            std::process::exit(1);
+        });
+        let problems = kanmli_core::words::Words::parse(&text).1;
+        if !problems.is_empty() {
+            eprintln!("warning: {} problem(s) in {w} (ignored)", problems.len());
+        }
         kn.set_words_pub(&text);
     }
     kn.set_dialect_pub(match dialect.as_str() {
@@ -60,28 +103,56 @@ fn main() {
             std::process::exit(2);
         }
     });
-    if let Some(spec) = val("--pi") {
+    if let Some(spec) = pi_arg {
         let mut pi = [0f32; 6];
         for part in spec.split(',') {
-            let (d, w) = part.split_once('=').expect("--pi MSA=0.6,MAG=0.4");
-            let i = ["MSA", "LEV", "EGY", "GLF", "IRQ", "MAG"].iter().position(|x| x.eq_ignore_ascii_case(d)).expect("dialect");
-            pi[i] = w.parse().expect("weight");
+            let Some((d, w)) = part.split_once('=') else {
+                eprintln!("invalid --pi entry '{part}' (expected MSA=0.6,MAG=0.4)");
+                std::process::exit(2);
+            };
+            let Some(idx) = ["MSA", "LEV", "EGY", "GLF", "IRQ", "MAG"]
+                .iter()
+                .position(|x| x.eq_ignore_ascii_case(d.trim()))
+            else {
+                eprintln!("unknown dialect in --pi: {d}");
+                std::process::exit(2);
+            };
+            let weight: f32 = match w.trim().parse::<f32>() {
+                Ok(v) if v.is_finite() && v >= 0.0 => v,
+                _ => {
+                    eprintln!("invalid weight in --pi: {w}");
+                    std::process::exit(2);
+                }
+            };
+            pi[idx] = weight;
         }
         let s: f32 = pi.iter().sum();
+        if !(s.is_finite() && s > 0.0) {
+            eprintln!("--pi weights must sum to a positive finite number");
+            std::process::exit(2);
+        }
         pi.iter_mut().for_each(|x| *x /= s);
         kn.set_posterior(pi);
     }
-    let strip = |s: &str| -> String { s.chars().filter(|c| !('\u{064B}'..='\u{0652}').contains(c) && *c != '\u{0670}').collect() };
+    let strip = t3a_engine::arabic::strip_marks;
     let (mut n, mut top1, mut hitk, mut mrr) = (0u32, 0u32, 0u32, 0f64);
     let mut misses = Vec::new();
     for f in files {
-        let text = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{f}: {e}"));
-        for line in text.lines() {
-            if line.trim().is_empty() || line.starts_with('#') || line.starts_with("latin\t") || line.starts_with("arabizi\t") {
+        let text = std::fs::read_to_string(f).unwrap_or_else(|e| {
+            eprintln!("{f}: {e}");
+            std::process::exit(1);
+        });
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let line = line.trim_end_matches('\r');
+            if line.trim().is_empty() || line.starts_with('#') {
                 continue;
             }
             let cols: Vec<&str> = line.split('\t').collect();
             if cols.len() < 2 {
+                continue;
+            }
+            let first = cols[0].trim();
+            if first.eq_ignore_ascii_case("latin") || first.eq_ignore_ascii_case("arabizi") {
                 continue;
             }
             if let Some(code) = &rows {
@@ -90,8 +161,17 @@ fn main() {
                     continue;
                 }
             }
-            let expected: Vec<String> = cols[1].split('|').map(|e| strip(e.trim())).collect();
-            let got: Vec<String> = kn.candidates_for(cols[0].trim()).iter().map(|c| strip(c)).collect();
+            let expected: Vec<String> = cols[1]
+                .split('|')
+                .map(|e| strip(e.trim()))
+                .filter(|e| !e.is_empty())
+                .collect();
+            if expected.is_empty() {
+                continue;
+            }
+            let raw = first;
+            let cands = kn.candidates_for(raw);
+            let got: Vec<String> = cands.iter().map(|c| strip(c)).collect();
             let rank = got.iter().position(|g| expected.contains(g));
             n += 1;
             if rank == Some(0) { top1 += 1; }
@@ -105,7 +185,7 @@ fn main() {
     let pct = |x: u32| 100.0 * x as f64 / n.max(1) as f64;
     println!("| dialect | n | first choice | in first {k} | MRR |\n|---|---|---|---|---|");
     println!("| {dialect} | {n} | {:.1}% ({top1}) | {:.1}% ({hitk}) | {:.3} |", pct(top1), pct(hitk), mrr / n.max(1) as f64);
-    if args.iter().any(|a| a == "--misses") && !misses.is_empty() {
+    if show_misses && !misses.is_empty() {
         println!("\nmisses (latin, expected, got top 3):\n{}", misses.join("\n"));
     }
 }

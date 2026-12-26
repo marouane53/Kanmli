@@ -25,8 +25,19 @@ pub const HABIT_BETA_MAX: f32 = 0.0;
 pub const HABIT_K: f32 = 3.0;
 /// Experiment hook (dev only): `KANMLI_HABIT_BETA` / `KANMLI_HABIT_K` override the two above.
 pub fn habit_params() -> (f32, f32) {
-    let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-    (env("KANMLI_HABIT_BETA", HABIT_BETA_MAX), env("KANMLI_HABIT_K", HABIT_K))
+    #[cfg(debug_assertions)]
+    {
+        let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
+        let beta = env("KANMLI_HABIT_BETA", HABIT_BETA_MAX);
+        let k = env("KANMLI_HABIT_K", HABIT_K);
+        let beta = if beta.is_finite() { beta.clamp(0.0, 1.0) } else { HABIT_BETA_MAX };
+        let k = if k.is_finite() { k.max(1e-3) } else { HABIT_K };
+        (beta, k)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        (HABIT_BETA_MAX, HABIT_K)
+    }
 }
 
 /// One confirmed word counts at most this many times in the habits.
@@ -36,6 +47,7 @@ pub const HABIT_MAX_REPEAT: u32 = 3;
 pub struct Pending {
     pub key: String,
     pub word: String,
+    pub base: String,
     pub at: Instant,
 }
 
@@ -49,11 +61,12 @@ impl Learner {
         self.pending.push_back(Pending {
             key: key.to_string(),
             word: word.to_string(),
+            base: t3a_engine::arabic::strip_marks(word),
             at: Instant::now(),
         });
     }
 
-    /// Remove the pending weak vote for (key, word); true if there was one.
+    /// Remove the pending weak vote for (key, word); true if at least one matching vote was removed.
     pub fn cancel(&mut self, key: &str, word: &str) -> bool {
         let base = t3a_engine::arabic::strip_marks(word);
         let before = self.pending.len();
@@ -61,7 +74,7 @@ impl Learner {
         if let Some(i) = self
             .pending
             .iter()
-            .rposition(|p| p.key == key && t3a_engine::arabic::strip_marks(&p.word) == base)
+            .rposition(|p| p.key == key && p.base == base)
         {
             self.pending.remove(i);
         }
@@ -82,13 +95,11 @@ impl Learner {
     }
 }
 
-/// Arabic letters only (marks allowed): no spaces, digits, Latin or punctuation.
+/// Arabic letters only (marks allowed; no tatweel, spaces, digits, Latin or punctuation).
+/// Includes Arabic Supplement letters (U+0750–U+077F, such as Moroccan ݣ).
 pub fn is_arabic_word(s: &str) -> bool {
     let base = t3a_engine::arabic::strip_marks(s);
-    !base.is_empty()
-        && base.chars().all(|c| {
-            ('\u{0621}'..='\u{064A}').contains(&c) || ('\u{0671}'..='\u{06D3}').contains(&c)
-        })
+    !base.is_empty() && base.chars().all(crate::words::is_letter)
 }
 
 /// Levenshtein distance over characters.
@@ -108,6 +119,9 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// Maximum byte length of a stored word (`JournalRecord::arabic`).
+const MAX_WORD_BYTES: usize = 84;
+
 /// A correction is learned only when the final word is Arabic and close to the one it replaces:
 /// at most 1 edit for words up to 3 letters, 2 up to 7, 3 beyond.
 pub fn is_plausible_correction(wrong: &str, fin: &str) -> bool {
@@ -115,10 +129,11 @@ pub fn is_plausible_correction(wrong: &str, fin: &str) -> bool {
         t3a_engine::arabic::strip_marks(wrong),
         t3a_engine::arabic::strip_marks(fin),
     );
-    if w == f || !is_arabic_word(&f) || !is_arabic_word(&w) {
+    if w == f || w.len() > MAX_WORD_BYTES || f.len() > MAX_WORD_BYTES || !is_arabic_word(&f) || !is_arabic_word(&w) {
         return false;
     }
-    let len = w.chars().count().max(f.chars().count());
+    let (wl, fl) = (w.chars().count(), f.chars().count());
+    let len = wl.max(fl);
     let allowed = if len <= 3 {
         1
     } else if len <= 7 {
@@ -126,7 +141,7 @@ pub fn is_plausible_correction(wrong: &str, fin: &str) -> bool {
     } else {
         3
     };
-    edit_distance(&w, &f) <= allowed
+    wl.abs_diff(fl) <= allowed && edit_distance(&w, &f) <= allowed
 }
 
 /// Letters to offer for 1–2 Latin characters typed inside an Arabic word, after the engine's own
@@ -189,6 +204,8 @@ mod tests {
         assert!(!is_plausible_correction("قال", "مكتوب"));
         assert!(!is_plausible_correction("برد", "برد2"));
         assert!(is_arabic_word("ڭال"));
+        assert!(is_arabic_word("نݣليزية"));
+        assert!(!is_arabic_word("بـرد"));
     }
 
     #[test]

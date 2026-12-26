@@ -9,10 +9,10 @@
 //! File format (UTF-8 text, one entry per line, tab-separated; `#` lines are notes):
 //!
 //! ```text
-//! Kanmli writing profile	1
-//! name	My writing
-//! 9dim	قديم	chosen	2
-//! hello	-	latin	1
+//! Kanmli writing profile  1
+//! name                    My writing
+//! 9dim                    قديم    chosen    2
+//! hello                   -       latin     1
 //! ```
 //!
 //! Columns: Latin spelling, Arabic word (`-` for `latin`), how it was learned, strength 1–3.
@@ -33,6 +33,11 @@ pub const OFTEN_MIN: u32 = 3;
 pub const MAX_STRENGTH: u32 = 3;
 /// The engine keeps at most this many choices per spelling.
 const MAX_CHOICES: usize = 4;
+/// Upper bounds on untrusted `.kanmli` files to prevent OOM / main-thread DoS.
+pub const MAX_PROFILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_PROFILE_KEYS: usize = 50_000;
+const MAX_OFTEN_PER_KEY: usize = 8;
+const MAX_REJECTED_PER_KEY: usize = 16;
 const MAX_KEY_BYTES: usize = 32;
 const MAX_WORD_BYTES: usize = 84;
 
@@ -98,33 +103,68 @@ pub struct Counts {
     pub rejected: usize,
 }
 
+/// Characters that can hide, spoof, or inject lines in plain-text profiles, listings, and alerts.
+pub fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Remove control, tab, newline, bidi/format characters and cap length for profile names.
+pub fn sanitize_name(name: &str) -> String {
+    name.trim()
+        .chars()
+        .filter(|&c| !is_unsafe_display_char(c))
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 fn is_valid_key(k: &str) -> bool {
     !k.is_empty()
         && k.len() <= MAX_KEY_BYTES
-        && !k.chars().any(|c| c.is_whitespace() || c.is_control())
+        && k.chars().all(|c| {
+            !c.is_whitespace()
+                && !is_unsafe_display_char(c)
+                && (c.is_ascii_alphanumeric() || matches!(c, '\'' | '-' | '_') || ('\u{00C0}'..='\u{024F}').contains(&c))
+        })
 }
 
 fn is_valid_word(w: &str) -> bool {
     !w.is_empty()
         && w.len() <= MAX_WORD_BYTES
         && crate::learn::is_arabic_word(w)
-        && !w.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !w.chars().any(|c| c.is_whitespace() || is_unsafe_display_char(c))
 }
 
-/// Sort a spelling's entries into the documented order, keeping the order of choices.
+/// Sort a spelling's entries into the documented order, keeping the order of choices and bounding
+/// each category per key.
 fn normalize_key(entries: &mut Vec<Entry>) {
     entries.sort_by_key(|e| match e.how {
         How::Chosen | How::Latin => 0,
         How::Often => 1,
         How::Rejected => 2,
     });
-    let mut choices = 0;
-    entries.retain(|e| {
-        if e.how.is_choice() {
+    let (mut choices, mut often, mut rejected) = (0usize, 0usize, 0usize);
+    entries.retain(|e| match e.how {
+        How::Chosen | How::Latin => {
             choices += 1;
             choices <= MAX_CHOICES
-        } else {
-            true
+        }
+        How::Often => {
+            often += 1;
+            often <= MAX_OFTEN_PER_KEY
+        }
+        How::Rejected => {
+            rejected += 1;
+            rejected <= MAX_REJECTED_PER_KEY
         }
     });
 }
@@ -173,7 +213,7 @@ impl Profile {
         for line in lines {
             let f: Vec<&str> = line.split('\t').map(str::trim).collect();
             if f.len() == 2 && f[0] == "name" {
-                p.name = f[1].chars().filter(|c| !c.is_control()).take(80).collect();
+                p.name = sanitize_name(f[1]);
                 continue;
             }
             let entry = (f.len() == 4)
@@ -190,6 +230,10 @@ impl Profile {
                 skipped += 1;
                 continue;
             };
+            if !p.keys.contains_key(&key) && p.keys.len() >= MAX_PROFILE_KEYS {
+                skipped += 1;
+                continue;
+            }
             let list = p.keys.entry(key).or_default();
             match list.iter_mut().find(|x| x.how == e.how && x.word == e.word) {
                 Some(x) => x.strength = x.strength.max(e.strength),
@@ -220,8 +264,9 @@ impl Profile {
         out.push_str("#   latin    = this spelling stays in Latin letters (the Arabic column is -)\n");
         out.push_str("# To leave an entry out, delete its line. Lines starting with # are notes.\n");
         out.push_str(&format!("{HEADER}\t{VERSION}\n"));
-        if !self.name.is_empty() {
-            out.push_str(&format!("name\t{}\n", self.name));
+        let safe_name = sanitize_name(&self.name);
+        if !safe_name.is_empty() {
+            out.push_str(&format!("name\t{safe_name}\n"));
         }
         for (k, list) in &self.keys {
             for e in list {

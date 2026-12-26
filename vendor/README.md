@@ -98,3 +98,26 @@ still pass (`cargo test -p t3a-engine -p t3a-data` in `type3arabi-1.1.5`: 94 pas
    above rejected it. With two layers this is exactly item 6. Kept in memory only, like the base. Read access for profiles: `is_empty`, `has_choice`, `has_explicit`, `negative_count`,
    `choices_by_key`, `negatives`, `weak_votes`. (Upstream declares `user_half_life_days = 90` in
    `params.rs` but no code applies it: nothing learned decays, personal or base.)
+8. **Security, robustness and correctness fixes** (`store.rs`, `user.rs`, `search.rs`, `oov.rs`,
+   `params.rs`, `charlm.rs`, `learning_file.rs`, `t3a-data/src/lib.rs`):
+   - `store.rs`: explicit `WriterCmd::{Record, Wipe, Flush(SyncSender<bool>)}` channel with a joined
+     writer handle on `Drop` (replacing `sent`/file-size polling so dropped or compacted records never
+     hang `flush`); `Wipe` deletes `snapshot.t3u` and `journal.t3j` under the lock, falls back to a
+     durable `KIND_WIPE` tombstone if the directory is read-only while `journal.t3j` is writable, and
+     reports write/wipe durability errors through `flush()`; ownership-checked `LockFile` tokens;
+     unique `create_new` temp files in `replace_file`; bounded `own` offsets (4096); single-pass
+     `compact_with`; `export()` replays `MemoryUser::to_records`; `import()` upgrades `KIND_CHOOSE`
+     to `KIND_CONFIRM` when `legacy_weak`.
+   - `user.rs`: `strip_marks(word).len() <= 84` and `saturating_add(1)` in record methods; zero-alloc
+     fast paths when `weak`/`neg` are empty; `Layered::sticky` breaks on `has_explicit(key)` (matching
+     `Layered::usr`); `evict()` handles `max_keys == 0`, rebuilds `words`, and deterministically caps
+     `choices`, `weak`, and `neg` at exact `max_keys` even on equal weights/timestamps.
+   - `search.rs` & `oov.rs`: `distinct_prior` uses `dialect::argmax(pi)`; `chunk_rules` scales `q_any`
+     by `sum(pi)` and clamps `arabic_len <= 3`; `order_hamza_variants` skips groups with differing
+     user scores and decouples from `distinct_bonus > 0`; `distinct_prior` is added outside `lm` so
+     bigram PMI is not cancelled; bounds checks on `nodes`/`words` and saturating arithmetic. (Generic
+     gemination stays suppressed on overridden chunks to preserve v0.4.1 Standard-mode scoring on
+     Darija doubled sun-letter words.)
+   - `params.rs`, `charlm.rs`, `learning_file.rs`, `t3a-data/src/lib.rs`: finite/bounded TOML params,
+     empty-slot guard in `CharLm::new`, checked arithmetic and control/bidi rejection in
+     `learning_file::decode`, checked arithmetic and `is_file()` check in `t3a-data`.

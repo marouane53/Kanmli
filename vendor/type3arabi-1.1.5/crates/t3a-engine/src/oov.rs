@@ -135,7 +135,7 @@ pub fn search(
     if n == 0 {
         return Vec::new();
     }
-    let beam = params.beam_oov * 2;
+    let beam = params.beam_oov.saturating_mul(2);
     let max_chunk = seed.max_chunk_len().max(2).max(sc.max_letter_len());
     let mut cache: HashMap<(usize, usize), Vec<EffRule>> = HashMap::new();
     let mut cols: Vec<Vec<Hyp>> = vec![Vec::new(); n + 1];

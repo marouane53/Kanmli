@@ -5,7 +5,7 @@
 //! correction or a rejection, the person's own or in the base, wins over it.
 //!
 //! File format: UTF-8, tab-separated, lines starting with `#` are notes. The first other line is the
-//! header `latin	arabic	kind	dialects`; then one row per spelling:
+//! header `latin | arabic | kind | dialects` (tab-separated); then one row per spelling:
 //!
 //! - `latin`: the spelling as typed, one word (letters, the digits used for Arabic sounds, `'`).
 //! - `arabic`: the word in Arabic script (letters and harakat). A name or a set phrase of up to three
@@ -19,12 +19,14 @@
 //! The words are matched on the whole typed spelling only: a listed word is not found behind a prefix
 //! typed in the same word (`w`, `b`, `l`, `f`, the article).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use t3a_engine::dialect::{Dialect, ALL};
 use t3a_engine::normalize::LatinBuffer;
 use t3a_engine::user::MemoryUser;
 
 pub const HEADER: [&str; 4] = ["latin", "arabic", "kind", "dialects"];
+/// Maximum size read for a default word list file.
+pub const MAX_WORDS_BYTES: u64 = 4 * 1024 * 1024;
 /// The journal's limits: a person may pick a listed word later, and that pick must fit a record.
 const MAX_KEY_BYTES: usize = 32;
 const MAX_WORD_BYTES: usize = 84;
@@ -83,13 +85,15 @@ pub fn is_arabic_text(s: &str) -> bool {
         })
 }
 
-fn is_letter(c: char) -> bool {
-    ('\u{0621}'..='\u{063A}').contains(&c) || ('\u{0641}'..='\u{064A}').contains(&c) || ('\u{0671}'..='\u{06D3}').contains(&c)
+pub fn is_letter(c: char) -> bool {
+    ('\u{0621}'..='\u{063A}').contains(&c)
+        || ('\u{0641}'..='\u{064A}').contains(&c)
+        || ('\u{0671}'..='\u{06D3}').contains(&c)
         || ('\u{0750}'..='\u{077F}').contains(&c)
 }
 
 fn is_mark(c: char) -> bool {
-    ('\u{064B}'..='\u{0652}').contains(&c) || c == '\u{0670}'
+    t3a_engine::arabic::is_mark(c)
 }
 
 /// The engine's key for a typed spelling, or `None` if the spelling is not one typed word.
@@ -126,6 +130,7 @@ impl Words {
     pub fn parse(text: &str) -> (Words, Vec<Problem>) {
         let mut problems = Vec::new();
         let mut rows: Vec<Row> = Vec::new();
+        let mut seen: HashSet<(String, String, u8)> = HashSet::new();
         let mut repeated = 0;
         let mut header_seen = false;
         for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
@@ -150,7 +155,7 @@ impl Words {
             let mut bad = Vec::new();
             let key = key_of(latin);
             if key.is_none() {
-                bad.push(format!("“{latin}” is not one typed word (letters, the digits 2 3 5 6 7 8 9, ')"));
+                bad.push(format!("“{latin}” is not one typed word (letters, digits, ')"));
             }
             if !is_arabic_text(arabic) {
                 bad.push(format!("“{arabic}” is not Arabic script only (letters and harakat, up to three words)"));
@@ -181,38 +186,43 @@ impl Words {
                 dialects: dialects.unwrap_or(0),
                 line,
             };
-            if rows.iter().any(|r| r.key == row.key && r.arabic == row.arabic && r.dialects == row.dialects) {
+            if !seen.insert((row.key.clone(), row.arabic.clone(), row.dialects)) {
                 repeated += 1;
                 continue;
             }
             rows.push(row);
         }
-        // Rows for the same spelling that give different words for a common dialect disagree.
-        let mut by_key: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (i, r) in rows.iter().enumerate() {
-            by_key.entry(r.key.as_str()).or_default().push(i);
-        }
+        // Rows for the same spelling that give different words for a common dialect disagree (O(N)).
+        let mut by_key: BTreeMap<&str, [Option<usize>; 6]> = BTreeMap::new();
         let mut drop = vec![false; rows.len()];
-        for idx in by_key.values() {
-            for (n, &a) in idx.iter().enumerate() {
-                for &b in &idx[n + 1..] {
-                    let (ra, rb) = (&rows[a], &rows[b]);
-                    let common = ra.dialects & rb.dialects;
-                    if common != 0 && ra.arabic != rb.arabic {
-                        problems.push(Problem {
-                            line: rb.line,
-                            what: format!(
-                                "“{}” gives {} here and {} on line {} for {}",
-                                rb.latin,
-                                rb.arabic,
-                                ra.arabic,
-                                ra.line,
-                                dialect_names(common)
-                            ),
-                        });
-                        drop[a] = true;
-                        drop[b] = true;
+        let mut conflicts: HashSet<(usize, usize)> = HashSet::new();
+        for (i, r) in rows.iter().enumerate() {
+            let slots = by_key.entry(r.key.as_str()).or_default();
+            for d in ALL {
+                if r.dialects & d.bit() == 0 {
+                    continue;
+                }
+                match slots[d as usize] {
+                    None => slots[d as usize] = Some(i),
+                    Some(prev) if rows[prev].arabic != r.arabic => {
+                        drop[prev] = true;
+                        drop[i] = true;
+                        if conflicts.insert((prev, i)) {
+                            let common = rows[prev].dialects & r.dialects;
+                            problems.push(Problem {
+                                line: r.line,
+                                what: format!(
+                                    "“{}” gives {} here and {} on line {} for {}",
+                                    r.latin,
+                                    r.arabic,
+                                    rows[prev].arabic,
+                                    rows[prev].line,
+                                    dialect_names(common)
+                                ),
+                            });
+                        }
                     }
+                    Some(_) => {}
                 }
             }
         }

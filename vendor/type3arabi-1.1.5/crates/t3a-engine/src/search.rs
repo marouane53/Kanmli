@@ -100,7 +100,7 @@ pub fn distinct_prior(q: [u8; 6], pi: &Posterior, params: &EngineParams) -> f32 
     if params.distinct_bonus <= 0.0 {
         return 0.0;
     }
-    let d = (0..6).max_by(|&a, &b| pi[a].total_cmp(&pi[b])).unwrap_or(0);
+    let d = crate::dialect::argmax(pi) as usize;
     if pi[d] < 0.5 || q[d] == 255 {
         return 0.0;
     }
@@ -166,12 +166,14 @@ fn chunk_rules(
     } else {
         explicit
     };
+    let pi_sum: f32 = pi.iter().copied().filter(|&w| w > 0.0).sum();
+    let pi_sum_lp = if pi_sum > 0.0 { pi_sum.ln() } else { 0.0 };
     chosen
         .into_iter()
         .map(|r| EffRule {
-            arabic: r.arabic[..r.arabic_len as usize].to_vec(),
+            arabic: r.arabic[..(r.arabic_len as usize).min(3)].to_vec(),
             lp: if r.q == [255; 6] {
-                dequantize_lp(r.q_any)
+                dequantize_lp(r.q_any) + pi_sum_lp
             } else {
                 dialect_mixture_lm(r.q, pi, dequantize_lp(r.q_any))
             },
@@ -180,19 +182,8 @@ fn chunk_rules(
         .collect()
 }
 
-/// Kanmli: rules of a chunk that has override rows. The compiled rows keep their own lists (the
-/// trained table may list one reading several times; the lattice takes the best) but score only with
-/// the π of the dialects the overrides do not cover; the override rows score with the π of the
-/// dialects they cover. A profile led by an overridden dialect gets its override readings, the others
-/// score as without overrides.
-fn overridden_rules(
-    chunks: &[t3a_data::Chunk],
-    rules: &[t3a_data::Rule],
-    seed: &SeedTables,
-    chunk_syms: &[char],
-    pos: u8,
-    pi: &Posterior,
-) -> Vec<EffRule> {
+/// Kanmli: split `pi` into `(covered, others)` for override rows matching `(chunk_syms, pos)`.
+fn split_override_pi(seed: &SeedTables, chunk_syms: &[char], pos: u8, pi: &Posterior) -> (Posterior, Posterior) {
     let (mut covered, mut others) = ([0f32; 6], [0f32; 6]);
     for d in crate::dialect::ALL {
         if seed.override_covers(chunk_syms, pos, d) {
@@ -201,6 +192,22 @@ fn overridden_rules(
             others[d as usize] = pi[d as usize];
         }
     }
+    (covered, others)
+}
+
+/// Kanmli: rules of a chunk that has override rows. Compiled rows apply only with the π of
+/// dialects the overrides do not cover (keeping upstream's per-row max semantics because the
+/// compiled table can list a reading several times); override rows apply with the π of dialects
+/// they cover.
+fn overridden_rules(
+    chunks: &[t3a_data::Chunk],
+    rules: &[t3a_data::Rule],
+    seed: &SeedTables,
+    chunk_syms: &[char],
+    pos: u8,
+    pi: &Posterior,
+) -> Vec<EffRule> {
+    let (covered, others) = split_override_pi(seed, chunk_syms, pos, pi);
     let mut out = Vec::new();
     if others.iter().any(|&w| w > 0.0) {
         out.extend(chunk_rules(chunks, rules, seed, chunk_syms, pos, &others));
@@ -280,7 +287,8 @@ impl RuleCtx<'_> {
             } else {
                 chunk_rules(self.chunks, self.rules, self.seed, c, pos, self.pi)
             };
-            // Kanmli: override rows list the plain doubled reading themselves.
+            // Kanmli: override rows list the plain doubled reading themselves (keeps v0.4.1
+            // Standard-mode behavior on Darija doubled sun-letter words).
             if !self.seed.has_override(c, pos) {
                 r.extend(gemination_rules(
                     self.chunks,
@@ -364,7 +372,7 @@ pub fn hamza_key(word: &str) -> String {
 /// and dialect web text (and dialect parallel data) drops it, so neither the transliteration score
 /// nor dialect frequencies should decide it (docs/03 §8, Owner feedback 2026-09-23). The lead
 /// spelling takes the group's best score; the other spellings stay directly after it.
-fn order_hamza_variants(cands: &mut [Candidate], orth: &[(f32, f32)]) {
+fn order_hamza_variants(cands: &mut [Candidate], orth: &[(f32, f32)], usr_scores: &[f32]) {
     let keys: Vec<String> = cands.iter().map(|c| hamza_key(&c.base)).collect();
     let mut done = vec![false; cands.len()];
     for i in 0..cands.len() {
@@ -376,6 +384,11 @@ fn order_hamza_variants(cands: &mut [Candidate], orth: &[(f32, f32)]) {
             done[j] = true;
         }
         if group.len() < 2 {
+            continue;
+        }
+        // Respect explicit user preference/rejection differences between hamza variants.
+        let first_usr = usr_scores[group[0]];
+        if group.iter().any(|&j| (usr_scores[j] - first_usr).abs() > 1e-6) {
             continue;
         }
         let orth_score = |j: usize| orth[j].1 + 1e-3 * orth[j].0;
@@ -497,7 +510,7 @@ pub fn search_trie(lattice: &mut TrieLattice, query: &SearchQuery<'_>) -> Search
     let known = |c: &[char]| ctx.known(c);
 
     let n = syms.len();
-    if n == 0 {
+    if n == 0 || nodes.is_empty() {
         return SearchResult {
             candidates: Vec::new(),
             hyps: Vec::new(),
@@ -680,18 +693,21 @@ pub fn search_trie(lattice: &mut TrieLattice, query: &SearchQuery<'_>) -> Search
 
     let mut scored_exact: Vec<Candidate> = Vec::new();
     let mut hyps: Vec<Hyp> = Vec::new();
-    // Per exact candidate: (transliteration score g, MSA log-prob) for hamza-variant ordering.
+    // Per exact candidate: (transliteration score g, dialect/MSA log-prob) for hamza-variant ordering.
     let mut orth: Vec<(f32, f32)> = Vec::new();
+    let mut usr_scores: Vec<f32> = Vec::new();
 
     for (&word_idx, &(g, back_idx)) in &best_exact {
-        let w_rec = &words[word_idx as usize];
+        let Some(w_rec) = words.get(word_idx as usize) else {
+            continue;
+        };
         let surface = data.string(w_rec.surface).unwrap_or("").to_string();
         let base = crate::arabic::strip_marks(&surface);
 
-        let lm = dialect_mixture_lm(w_rec.q, pi, params.unseen_dialect_lp)
-            + distinct_prior(w_rec.q, pi, params);
+        let lm = dialect_mixture_lm(w_rec.q, pi, params.unseen_dialect_lp);
+        let dp = distinct_prior(w_rec.q, pi, params);
 
-        // Bigram bonus
+        // Bigram bonus (computed against raw mixture LM so distinct_prior does not cancel PMI).
         let mut ctx_score = 0.0f32;
         if let (Some(bv), Some(pw_idx)) = (bigr_view, prev_word_idx) {
             let succs = bv.successors_of(pw_idx as usize);
@@ -705,7 +721,7 @@ pub fn search_trie(lattice: &mut TrieLattice, query: &SearchQuery<'_>) -> Search
         let usr_score = user.usr(key, &base);
         // `g` already carries λ_tm (applied per rule in the lattice).
         let total_score = g
-            + params.lambda_lm * lm
+            + params.lambda_lm * (lm + dp)
             + params.lambda_ctx * ctx_score
             + params.lambda_usr * usr_score;
 
@@ -748,12 +764,13 @@ pub fn search_trie(lattice: &mut TrieLattice, query: &SearchQuery<'_>) -> Search
         };
         // Kanmli: in a profile led by a dialect (Darija), the hamza spelling most frequent in that
         // dialect leads (اش, اجي), as people write it; MSA-led profiles keep upstream's MSA rule.
-        let orth_lp = if pi[0] < 0.5 && params.distinct_bonus > 0.0 {
+        let orth_lp = if pi[0] < 0.5 {
             dialect_mixture_lm(w_rec.q, pi, params.unseen_dialect_lp)
         } else {
             msa_lp
         };
         orth.push((g, orth_lp));
+        usr_scores.push(usr_score);
         scored_exact.push(Candidate {
             word: Some(word_idx),
             text,
@@ -764,7 +781,7 @@ pub fn search_trie(lattice: &mut TrieLattice, query: &SearchQuery<'_>) -> Search
         });
     }
 
-    order_hamza_variants(&mut scored_exact, &orth);
+    order_hamza_variants(&mut scored_exact, &orth, &usr_scores);
     scored_exact.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -791,7 +808,9 @@ pub fn search_trie(lattice: &mut TrieLattice, query: &SearchQuery<'_>) -> Search
                     let node_ref = &nodes[curr_node as usize];
                     if extra_depth > 0 && node_ref.word > 0 && (node_ref.flags & 2) == 0 {
                         let w_idx = node_ref.word - 1;
-                        let w_rec = &words[w_idx as usize];
+                        let Some(w_rec) = words.get(w_idx as usize) else {
+                            continue;
+                        };
                         let surf = data.string(w_rec.surface).unwrap_or("");
                         let base = crate::arabic::strip_marks(surf);
 
@@ -837,7 +856,7 @@ pub fn search_trie(lattice: &mut TrieLattice, query: &SearchQuery<'_>) -> Search
         params,
         pi,
         syms,
-        params.k_oov + 2,
+        params.k_oov.saturating_add(2),
         chlm.as_ref(),
         oov::Typing {
             initial_emph: query.initial_emph,
@@ -941,7 +960,7 @@ mod tests {
             cand("وكتب", -14.0),
         ];
         let orth = vec![(-3.0, -11.4), (-5.0, -11.2), (-4.0, -10.0)];
-        order_hamza_variants(&mut c, &orth);
+        order_hamza_variants(&mut c, &orth, &[0.0; 3]);
         c.sort_by(|a, b| b.score.total_cmp(&a.score));
         let order: Vec<&str> = c.iter().map(|x| x.base.as_str()).collect();
         assert_eq!(order, ["أكتب", "اكتب", "وكتب"]);

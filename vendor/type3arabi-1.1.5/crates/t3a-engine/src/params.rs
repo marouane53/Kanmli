@@ -103,143 +103,187 @@ impl EngineParams {
                 let v = v.trim();
                 match k {
                     "beam" => {
-                        if let Ok(val) = v.parse() {
-                            self.beam = val;
+                        if let Ok(val) = v.parse::<usize>() {
+                            self.beam = val.clamp(1, 1024);
                         }
                     }
                     "beam_oov" => {
-                        if let Ok(val) = v.parse() {
-                            self.beam_oov = val;
+                        if let Ok(val) = v.parse::<usize>() {
+                            self.beam_oov = val.clamp(1, 1024);
                         }
                     }
                     "prune_delta" => {
-                        if let Ok(val) = v.parse() {
-                            self.prune_delta = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.prune_delta = val.max(0.0);
+                            }
                         }
                     }
                     "k_exact" => {
-                        if let Ok(val) = v.parse() {
-                            self.k_exact = val;
+                        if let Ok(val) = v.parse::<usize>() {
+                            self.k_exact = val.min(256);
                         }
                     }
                     "k_completion" => {
-                        if let Ok(val) = v.parse() {
-                            self.k_completion = val;
+                        if let Ok(val) = v.parse::<usize>() {
+                            self.k_completion = val.min(256);
                         }
                     }
                     "k_oov" => {
-                        if let Ok(val) = v.parse() {
-                            self.k_oov = val;
+                        if let Ok(val) = v.parse::<usize>() {
+                            self.k_oov = val.min(256);
                         }
                     }
                     "gamma_completion" => {
-                        if let Ok(val) = v.parse() {
-                            self.gamma_completion = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.gamma_completion = val;
+                            }
                         }
                     }
                     "p_gem" => {
-                        if let Ok(val) = v.parse() {
-                            self.p_gem = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() && val > 0.0 {
+                                self.p_gem = val.min(1.0);
+                            }
                         }
                     }
                     "p_waw_alif" => {
-                        if let Ok(val) = v.parse() {
-                            self.p_waw_alif = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() && val > 0.0 {
+                                self.p_waw_alif = val.min(1.0);
+                            }
                         }
                     }
                     "oov_penalty" => {
-                        if let Ok(val) = v.parse() {
-                            self.oov_penalty = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.oov_penalty = val;
+                            }
                         }
                     }
                     "custom_bonus" => {
-                        if let Ok(val) = v.parse() {
-                            self.custom_bonus = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.custom_bonus = val;
+                            }
                         }
                     }
                     "custom_lm" => {
-                        if let Ok(val) = v.parse() {
-                            self.custom_lm = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.custom_lm = val;
+                            }
                         }
                     }
                     "unseen_dialect_lp" => {
-                        if let Ok(val) = v.parse() {
-                            self.unseen_dialect_lp = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.unseen_dialect_lp = val;
+                            }
                         }
                     }
                     "dialect_eta" => {
-                        if let Ok(val) = v.parse() {
-                            self.dialect_eta = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() && val >= 0.0 {
+                                self.dialect_eta = val;
+                            }
                         }
                     }
                     "dialect_floor" => {
-                        if let Ok(val) = v.parse() {
-                            self.dialect_floor = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() && val >= 0.0 {
+                                self.dialect_floor = val.min(1.0);
+                            }
                         }
                     }
                     "user_half_life_days" => {
-                        if let Ok(val) = v.parse() {
-                            self.user_half_life_days = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() && val >= 0.0 {
+                                self.user_half_life_days = val;
+                            }
                         }
                     }
                     "lambda_tm" => {
-                        if let Ok(val) = v.parse() {
-                            self.lambda_tm = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.lambda_tm = val;
+                            }
                         }
                     }
                     "lambda_lm" => {
-                        if let Ok(val) = v.parse() {
-                            self.lambda_lm = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.lambda_lm = val;
+                            }
                         }
                     }
                     "lambda_ctx" => {
-                        if let Ok(val) = v.parse() {
-                            self.lambda_ctx = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.lambda_ctx = val;
+                            }
                         }
                     }
                     "lambda_usr" => {
-                        if let Ok(val) = v.parse() {
-                            self.lambda_usr = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.lambda_usr = val;
+                            }
                         }
                     }
                     "lambda_chr" => {
-                        if let Ok(val) = v.parse() {
-                            self.lambda_chr = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.lambda_chr = val;
+                            }
                         }
                     }
                     "max_candidates" => {
-                        if let Ok(val) = v.parse() {
-                            self.max_candidates = val;
+                        if let Ok(val) = v.parse::<usize>() {
+                            self.max_candidates = val.clamp(1, 256);
                         }
                     }
                     "p_initial_emphatic" => {
-                        if let Ok(val) = v.parse() {
-                            self.p_initial_emphatic = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() && val >= 0.0 {
+                                self.p_initial_emphatic = val.min(1.0);
+                            }
                         }
                     }
                     "p_digraph_split" => {
-                        if let Ok(val) = v.parse() {
-                            self.p_digraph_split = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() && val >= 0.0 {
+                                self.p_digraph_split = val.min(1.0);
+                            }
                         }
                     }
                     "distinct_bonus" => {
-                        if let Ok(val) = v.parse() {
-                            self.distinct_bonus = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() && val >= 0.0 {
+                                self.distinct_bonus = val;
+                            }
                         }
                     }
                     "distinct_cap" => {
-                        if let Ok(val) = v.parse() {
-                            self.distinct_cap = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() && val >= 0.0 {
+                                self.distinct_cap = val;
+                            }
                         }
                     }
                     "seed_floor" => {
-                        if let Ok(val) = v.parse() {
-                            self.seed_floor = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() && val >= 0.0 {
+                                self.seed_floor = val.min(1.0);
+                            }
                         }
                     }
                     "oov_lead_margin" => {
-                        if let Ok(val) = v.parse() {
-                            self.oov_lead_margin = val;
+                        if let Ok(val) = v.parse::<f32>() {
+                            if val.is_finite() {
+                                self.oov_lead_margin = val;
+                            }
                         }
                     }
                     _ => {}

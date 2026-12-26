@@ -17,7 +17,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +28,8 @@ const LOCK: &str = "compact.lock";
 pub const COMPACT_AT_BYTES: u64 = 256 * 1024;
 /// docs/03 §9.4: at most 50,000 keys survive a compaction (LRU by last use).
 pub const MAX_KEYS: usize = 50_000;
+/// Cap `own` offsets when `sync()` is not called in long-lived sessions.
+const MAX_OWN_OFFSETS: usize = 4_096;
 /// A lock file older than this belongs to a process that died while compacting.
 const LOCK_STALE: Duration = Duration::from_secs(30);
 /// How long a writer waits for a running compaction before appending anyway.
@@ -35,12 +37,21 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 /// Repeats per learned choice when a compacted model is exported (`MemoryUser::to_records`).
 const EXPORT_MAX_REPEAT: u32 = 16;
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+enum WriterCmd {
+    Record(JournalRecord),
+    Wipe,
+    Flush(SyncSender<bool>),
+}
+
 /// Persistent user store managing learning, journal append, and cross-process tailing.
 pub struct UserStore {
     dir: PathBuf,
     read_only: bool,
     model: Arc<RwLock<MemoryUser>>,
-    tx: Option<Sender<JournalRecord>>,
+    tx: Mutex<Option<Sender<WriterCmd>>>,
+    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Journal bytes already applied to `model`.
     last_journal_offset: Arc<AtomicU64>,
     /// Offsets of records this process appended (already applied in memory when committed), skipped
@@ -134,6 +145,10 @@ fn load_all(dir: &Path) -> (MemoryUser, u64) {
 
 fn load_all_with(dir: &Path, legacy_weak: bool) -> (MemoryUser, u64) {
     let journal = std::fs::read(dir.join(JOURNAL)).unwrap_or_default();
+    load_from_journal(dir, &journal, legacy_weak)
+}
+
+fn load_from_journal(dir: &Path, journal: &[u8], legacy_weak: bool) -> (MemoryUser, u64) {
     let aligned = journal.len() / RECORD_SIZE * RECORD_SIZE;
     let (mut user, start) = match std::fs::read(dir.join(SNAPSHOT))
         .ok()
@@ -141,7 +156,7 @@ fn load_all_with(dir: &Path, legacy_weak: bool) -> (MemoryUser, u64) {
     {
         Some((u, mark)) => {
             let still_there = mark.consumed as usize <= aligned
-                && SnapshotMark::prefix_of(&journal, mark.consumed) == mark.prefix_hash;
+                && SnapshotMark::prefix_of(journal, mark.consumed) == mark.prefix_hash;
             (
                 u,
                 if still_there {
@@ -157,28 +172,42 @@ fn load_all_with(dir: &Path, legacy_weak: bool) -> (MemoryUser, u64) {
     (user, aligned as u64)
 }
 
-/// The compaction lock (a file created exclusively; removed on drop).
-struct LockFile(PathBuf);
+/// The compaction lock (a file created exclusively with an owner token; removed on drop only if owned).
+struct LockFile {
+    path: PathBuf,
+    token: String,
+}
 
 impl LockFile {
-    fn acquire(dir: &Path) -> Option<LockFile> {
+    fn acquire(dir: &Path) -> std::io::Result<Option<LockFile>> {
         let path = dir.join(LOCK);
+        let token = format!(
+            "{}:{}\n",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         for _ in 0..2 {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Some(LockFile(path)),
-                Err(_) if lock_is_stale(&path) => {
+                Ok(mut f) => {
+                    let _ = f.write_all(token.as_bytes());
+                    return Ok(Some(LockFile { path, token }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && lock_is_stale(&path) => {
                     let _ = std::fs::remove_file(&path);
                 }
-                Err(_) => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+                Err(e) => return Err(e),
             }
         }
-        None
+        Ok(None)
     }
 }
 
 impl Drop for LockFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -199,15 +228,28 @@ fn wait_for_compaction(dir: &Path) {
     }
 }
 
-/// Write `bytes` to `name` atomically (temp file in the same folder, then rename over it).
+/// Write `bytes` to `name` atomically (unique exclusive temp file in the same folder, then rename).
 fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = dir.join(format!("{name}.tmp"));
-    {
-        let mut f = File::create(&tmp)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, dir.join(name))
+    if let Err(e) = std::fs::rename(&tmp, dir.join(name)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Merge snapshot + journal into a new snapshot and truncate the journal (docs/03 §9.4). Returns
@@ -219,12 +261,12 @@ pub fn compact(dir: &Path) -> std::io::Result<bool> {
 }
 
 fn compact_with(dir: &Path, legacy_weak: bool) -> std::io::Result<bool> {
-    let Some(_lock) = LockFile::acquire(dir) else {
+    let Some(_lock) = LockFile::acquire(dir)? else {
         return Ok(false);
     };
     let journal = std::fs::read(dir.join(JOURNAL)).unwrap_or_default();
     let aligned = journal.len() / RECORD_SIZE * RECORD_SIZE;
-    let (mut user, _) = load_all_with(dir, legacy_weak);
+    let (mut user, _) = load_from_journal(dir, &journal, legacy_weak);
     user.evict(MAX_KEYS);
     let mark = SnapshotMark {
         consumed: aligned as u64,
@@ -259,47 +301,112 @@ impl UserStore {
         let own: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
 
         // Background writer thread if writable (R4: the store itself is opened lazily).
-        let tx = if !read_only {
-            let (sender, receiver) = channel::<JournalRecord>();
+        let (tx, writer) = if !read_only {
+            let (sender, receiver) = channel::<WriterCmd>();
             let dir2 = dir.to_path_buf();
             let own2 = Arc::clone(&own);
-            std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("t3a-user-writer".into())
                 .spawn(move || {
                     let j_path = dir2.join(JOURNAL);
-                    while let Ok(rec) = receiver.recv() {
-                        wait_for_compaction(&dir2);
-                        let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&j_path)
-                        else {
-                            continue;
-                        };
-                        if f.write_all(&rec.to_bytes()).is_err() {
-                            continue;
-                        }
-                        let _ = f.flush();
-                        // An append lands at the end of the file: our handle's position is its end.
-                        if let Ok(end) = f.stream_position() {
-                            if let Ok(mut o) = own2.lock() {
-                                o.push(end.saturating_sub(RECORD_SIZE as u64));
+                    let s_path = dir2.join(SNAPSHOT);
+                    let mut pending_err = false;
+                    while let Ok(cmd) = receiver.recv() {
+                        match cmd {
+                            WriterCmd::Flush(ack) => {
+                                let ok = !pending_err;
+                                pending_err = false;
+                                let _ = ack.send(ok);
                             }
-                            if end > COMPACT_AT_BYTES {
-                                drop(f);
-                                let _ = compact_with(&dir2, legacy_weak);
+                            WriterCmd::Wipe => {
+                                wait_for_compaction(&dir2);
+                                let _lock = LockFile::acquire(&dir2).ok().flatten();
+                                // Remove plaintext learned words from disk instead of keeping them behind KIND_WIPE.
+                                let s_rm = std::fs::remove_file(&s_path);
+                                let j_rm = std::fs::remove_file(&j_path);
+                                let gone = |r: std::io::Result<()>| {
+                                    r.is_ok()
+                                        || r.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                                };
+                                let removed_ok = gone(s_rm) && gone(j_rm);
+                                if removed_ok {
+                                    if let Ok(mut o) = own2.lock() {
+                                        o.clear();
+                                    }
+                                } else {
+                                    // Directory may be read-only while journal.t3j is still writable:
+                                    // persist a durable KIND_WIPE tombstone; otherwise report failure on flush().
+                                    let appended = JournalRecord::new(KIND_WIPE, current_timestamp(), "", "")
+                                        .is_some_and(|rec| {
+                                            OpenOptions::new()
+                                                .append(true)
+                                                .open(&j_path)
+                                                .and_then(|mut f| {
+                                                    f.write_all(&rec.to_bytes())?;
+                                                    f.flush()?;
+                                                    f.sync_all()
+                                                })
+                                                .is_ok()
+                                        });
+                                    if appended {
+                                        if let Ok(mut o) = own2.lock() {
+                                            o.clear();
+                                        }
+                                    } else {
+                                        pending_err = true;
+                                    }
+                                }
+                            }
+                            WriterCmd::Record(rec) => {
+                                wait_for_compaction(&dir2);
+                                let Ok(mut f) =
+                                    OpenOptions::new().create(true).append(true).open(&j_path)
+                                else {
+                                    pending_err = true;
+                                    continue;
+                                };
+                                if f.write_all(&rec.to_bytes()).is_err() || f.flush().is_err() {
+                                    pending_err = true;
+                                    continue;
+                                }
+                                // An append lands at the end of the file: our handle's position is its end.
+                                if let Ok(end) = f.stream_position() {
+                                    if let Ok(mut o) = own2.lock() {
+                                        if o.len() >= MAX_OWN_OFFSETS {
+                                            o.clear();
+                                        }
+                                        o.push(end.saturating_sub(RECORD_SIZE as u64));
+                                    }
+                                    if end > COMPACT_AT_BYTES {
+                                        drop(f);
+                                        match compact_with(&dir2, legacy_weak) {
+                                            Ok(true) => {
+                                                if let Ok(mut o) = own2.lock() {
+                                                    o.clear();
+                                                }
+                                            }
+                                            Ok(false) => {}
+                                            Err(_) => pending_err = true,
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                })
-                .ok();
-            Some(sender)
+                }) {
+                Ok(handle) => (Some(sender), Some(handle)),
+                Err(_) => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
 
         Ok(Self {
             dir: dir.to_path_buf(),
             read_only,
             model,
-            tx,
+            tx: Mutex::new(tx),
+            writer: Mutex::new(writer),
             last_journal_offset,
             own,
             snapshot_stamp: Mutex::new(stamp),
@@ -307,6 +414,32 @@ impl UserStore {
             base: RwLock::new(None),
             defaults: RwLock::new(None),
         })
+    }
+
+    /// Wait up to `timeout` until every command sent before this call has been processed by the
+    /// writer thread. Returns true only when completed without durability errors (or read-only).
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let sender = self.tx.lock().ok().and_then(|g| g.clone());
+        let Some(tx) = sender else {
+            return self.read_only;
+        };
+        let (ack_tx, ack_rx) = sync_channel(1);
+        if tx.send(WriterCmd::Flush(ack_tx)).is_err() {
+            return false;
+        }
+        ack_rx.recv_timeout(timeout).unwrap_or(false)
+    }
+
+    fn send_cmd(&self, cmd: WriterCmd) -> bool {
+        let sender = self.tx.lock().ok().and_then(|g| g.clone());
+        let Some(tx) = sender else {
+            return false;
+        };
+        tx.send(cmd).is_ok()
+    }
+
+    fn has_writer(&self) -> bool {
+        self.tx.lock().is_ok_and(|g| g.is_some())
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -386,13 +519,13 @@ impl UserStore {
         }
 
         // Send to persistent writer if not read-only
-        if let Some(ref tx) = self.tx {
+        if self.has_writer() {
             let ts = current_timestamp();
             let rec = JournalRecord::new(KIND_CHOOSE, ts, key, word).or_else(|| {
                 JournalRecord::new(KIND_CHOOSE, ts, key, &crate::arabic::strip_marks(word))
             });
             if let Some(rec) = rec {
-                let _ = tx.send(rec);
+                self.send_cmd(WriterCmd::Record(rec));
             }
             if rank > 0 && navigated {
                 if let Some(t) = top {
@@ -403,7 +536,7 @@ impl UserStore {
                             key,
                             &crate::arabic::strip_marks(t),
                         ) {
-                            let _ = tx.send(rec);
+                            self.send_cmd(WriterCmd::Record(rec));
                         }
                     }
                 }
@@ -412,21 +545,13 @@ impl UserStore {
     }
 
     /// Export what was learned (everything since the last wipe), plus optional settings, as a
-    /// `.t3learn` file (docs/03 §9.5). Before the first compaction this is the journal's own history;
-    /// afterwards the compacted model is written out as records (`MemoryUser::to_records`).
+    /// `.t3learn` file (docs/03 §9.5). Always exported from the replayed model so forgotten entries
+    /// do not leak before the first compaction.
     pub fn export(&self, settings: Option<&str>) -> std::io::Result<Vec<u8>> {
-        let journal = match std::fs::read(self.dir.join(JOURNAL)) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
-        let records = if self.dir.join(SNAPSHOT).exists() {
-            load_all_with(&self.dir, self.legacy_weak)
-                .0
-                .to_records(current_timestamp(), EXPORT_MAX_REPEAT)
-        } else {
-            crate::learning_file::effective_records(&journal)
-        };
+        let _ = self.flush(Duration::from_millis(500));
+        let records = load_all_with(&self.dir, self.legacy_weak)
+            .0
+            .to_records(current_timestamp(), EXPORT_MAX_REPEAT);
         Ok(crate::learning_file::encode(&records, settings))
     }
 
@@ -438,7 +563,7 @@ impl UserStore {
         file: &crate::learning_file::LearningFile,
         replace: bool,
     ) -> std::io::Result<usize> {
-        if self.tx.is_none() {
+        if !self.has_writer() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "the learning store is read-only here",
@@ -449,32 +574,39 @@ impl UserStore {
         }
         let mut n = 0;
         for rec in &file.records {
-            let (Some(_), Some(_)) = (rec.latin_str(), rec.arabic_str()) else {
+            let (Some(l), Some(a)) = (rec.latin_str(), rec.arabic_str()) else {
                 continue;
             };
             if !crate::journal::is_learning_kind(rec.kind) {
                 continue;
             }
+            // Under `legacy_weak`, imported upstream KIND_CHOOSE records must be saved as
+            // KIND_CONFIRM so they are not silently downgraded to weak votes on next restart.
+            let stored = if self.legacy_weak && rec.kind == KIND_CHOOSE {
+                JournalRecord::new(KIND_CONFIRM, rec.ts, l, a).unwrap_or(*rec)
+            } else {
+                *rec
+            };
             if let Ok(mut user) = self.model.write() {
-                apply(rec, &mut user);
+                apply(&stored, &mut user);
             }
-            if let Some(ref tx) = self.tx {
-                let _ = tx.send(*rec);
-            }
+            self.send_cmd(WriterCmd::Record(stored));
             n += 1;
         }
         Ok(n)
     }
 
-    fn send(&self, kind: u8, key: &str, word: &str) {
-        if let Some(ref tx) = self.tx {
-            let ts = current_timestamp();
-            let rec = JournalRecord::new(kind, ts, key, word).or_else(|| {
-                JournalRecord::new(kind, ts, key, &crate::arabic::strip_marks(word))
-            });
-            if let Some(rec) = rec {
-                let _ = tx.send(rec);
-            }
+    fn send(&self, kind: u8, key: &str, word: &str) -> u64 {
+        if !self.has_writer() {
+            return 0;
+        }
+        let ts = current_timestamp();
+        let rec = JournalRecord::new(kind, ts, key, word).or_else(|| {
+            JournalRecord::new(kind, ts, key, &crate::arabic::strip_marks(word))
+        });
+        match rec {
+            Some(rec) => u64::from(self.send_cmd(WriterCmd::Record(rec))),
+            None => 0,
         }
     }
 
@@ -483,8 +615,7 @@ impl UserStore {
         if let Ok(mut user) = self.model.write() {
             user.record_weak(key, word);
         }
-        self.send(KIND_WEAK, key, word);
-        u64::from(self.tx.is_some())
+        self.send(KIND_WEAK, key, word)
     }
 
     /// Kanmli: an explicit pick or a correction: `word` is the choice for `key`; `rejected` (the
@@ -500,17 +631,11 @@ impl UserStore {
                 user.record_negative(key, r);
             }
         }
-        self.send(KIND_CONFIRM, key, word);
-        let mut n = 1;
+        let mut n = self.send(KIND_CONFIRM, key, word);
         if let Some(r) = rejected {
-            self.send(KIND_NEGATIVE, key, &crate::arabic::strip_marks(r));
-            n += 1;
+            n += self.send(KIND_NEGATIVE, key, &crate::arabic::strip_marks(r));
         }
-        if self.tx.is_some() {
-            n
-        } else {
-            0
-        }
+        n
     }
 
     /// Kanmli: negative evidence alone (`word` turned down for `key`), e.g. from a writing profile
@@ -523,8 +648,7 @@ impl UserStore {
         if let Ok(mut user) = self.model.write() {
             user.record_negative(key, &base);
         }
-        self.send(KIND_NEGATIVE, key, &base);
-        u64::from(self.tx.is_some())
+        self.send(KIND_NEGATIVE, key, &base)
     }
 
     /// Kanmli: forget one learned choice (and that key's negative evidence and weak votes).
@@ -532,8 +656,7 @@ impl UserStore {
         if let Ok(mut user) = self.model.write() {
             user.forget(key, word);
         }
-        self.send(KIND_FORGET, key, word);
-        u64::from(self.tx.is_some())
+        self.send(KIND_FORGET, key, word)
     }
 
     /// Kanmli: the `n` most recent choices (key, word), newest first.
@@ -555,15 +678,27 @@ impl UserStore {
             .map_or_else(|_| Vec::new(), |m| m.choice_pairs())
     }
 
-    /// Wipe all user learning.
+    /// Wipe all user learning (in memory and from disk).
     pub fn wipe(&self) {
         if let Ok(mut user) = self.model.write() {
             *user = MemoryUser::new();
         }
-        if let Some(ref tx) = self.tx {
-            let ts = current_timestamp();
-            if let Some(rec) = JournalRecord::new(KIND_WIPE, ts, "", "") {
-                let _ = tx.send(rec);
+        self.last_journal_offset.store(0, Ordering::Release);
+        if let Ok(mut s) = self.snapshot_stamp.lock() {
+            *s = None;
+        }
+        self.send_cmd(WriterCmd::Wipe);
+    }
+}
+
+impl Drop for UserStore {
+    fn drop(&mut self) {
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut w) = self.writer.lock() {
+            if let Some(handle) = w.take() {
+                let _ = handle.join();
             }
         }
     }

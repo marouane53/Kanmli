@@ -4,6 +4,7 @@
 use super::*;
 use std::ffi::CString;
 use std::path::PathBuf;
+use std::time::Instant;
 
 fn model() -> Option<CString> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/type3arabi.dat");
@@ -279,13 +280,10 @@ fn export_then_import_into_a_fresh_store() {
 
 fn journal_kinds(dir: &Path) -> Vec<(u8, String, String)> {
     let bytes = std::fs::read(dir.join("journal.t3j")).unwrap_or_default();
-    bytes
-        .chunks_exact(t3a_engine::journal::RECORD_SIZE)
-        .filter_map(|c| {
-            let mut b = [0u8; 128];
-            b.copy_from_slice(c);
-            t3a_engine::journal::JournalRecord::from_bytes(&b)
-        })
+    let (chunks, _) = bytes.as_chunks::<{ t3a_engine::journal::RECORD_SIZE }>();
+    chunks
+        .iter()
+        .filter_map(t3a_engine::journal::JournalRecord::from_bytes)
         .map(|r| (r.kind, r.latin_str().unwrap_or("").to_string(), r.arabic_str().unwrap_or("").to_string()))
         .collect()
 }
@@ -857,4 +855,507 @@ fn profiles_and_base_files_saved_by_version_0_3_still_load() {
     assert_eq!(top_for(&h, "bard"), "بارد");
     drop(h);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audit regression tests
+
+#[test]
+fn raw_first_space_does_not_queue_weak_raw_latin_and_flush_handles_dropped_key() {
+    let dir = tempdir("raw-first-flush");
+    let Some(h) = open(Some(&dir)) else { return };
+    type_word(&h, "salam");
+    unsafe { kanmli_commit(h.0, 0, KANMLI_RAW) };
+    assert!(unsafe { kanmli_flush(h.0, 500) });
+
+    // Reopening shows RawLatin at index 0; pressing Space on index 0 keeps Latin without weak vote.
+    let j = type_word(&h, "salam");
+    assert_eq!(items(&j)[0], "salam", "RawLatin should be first: {j}");
+    let c = s(unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) });
+    assert_eq!(field(&c, "t"), "salam");
+    assert_eq!(field(&c, "weak"), "false", "Space on RawLatin must not queue weak vote: {c}");
+
+    // A >32-byte key is rejected by kanmli_correct and dropped by the journal writer; flush must still return promptly.
+    let long_key = "a".repeat(33);
+    assert!(!unsafe { kanmli_correct(h.0, cs(&long_key).as_ptr(), cs("سلم").as_ptr(), cs("سلام").as_ptr()) });
+    unsafe { (*h.0).store.as_ref().unwrap().record_confirm(&long_key, "سلام", Some("سلم")) };
+    assert!(unsafe { kanmli_flush(h.0, 500) });
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kanmli_forget_removes_plaintext_journal_and_snapshot_from_disk() {
+    let dir = tempdir("forget-wipe");
+    let Some(h) = open(Some(&dir)) else { return };
+    type_word(&h, "salam");
+    unsafe { kanmli_commit(h.0, 1, KANMLI_SPACE) };
+    assert!(unsafe { kanmli_flush(h.0, 500) });
+    assert!(dir.join("journal.t3j").exists() || dir.join("snapshot.t3u").exists());
+    unsafe { kanmli_forget(h.0) };
+    assert!(unsafe { kanmli_flush(h.0, 500) });
+    assert!(!dir.join("journal.t3j").exists(), "journal.t3j should be deleted");
+    assert!(!dir.join("snapshot.t3u").exists(), "snapshot.t3u should be deleted");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn moroccan_gaf_u0763_is_accepted_and_profile_sanitizes_and_bounds_entries() {
+    let (root, dir) = nested("gaf-profile");
+    let Some(h) = open(Some(&dir)) else { return };
+    assert!(
+        unsafe { kanmli_correct(h.0, cs("negliza").as_ptr(), cs("نكليزية").as_ptr(), cs("نݣليزية").as_ptr()) },
+        "U+0763 (ݣ) must be accepted by kanmli_correct"
+    );
+    assert!(
+        !unsafe { kanmli_correct(h.0, cs("brd").as_ptr(), cs("برد").as_ptr(), cs("بـرد").as_ptr()) },
+        "tatweel U+0640 must be rejected by kanmli_correct"
+    );
+    assert!(unsafe { kanmli_flush(h.0, 500) });
+
+    let (p, _skipped) = crate::profile::Profile::parse(
+        "Kanmli writing profile\t1\n\
+         name\tAlice\r\nInjected\n\
+         negliza\tنݣليزية\tchosen\t1\n\
+         bad\t\u{202e}سلم\tchosen\t1\n\
+         عربي\tسلام\tchosen\t1\n",
+    )
+    .unwrap();
+    assert!(!p.name.contains('\n') && !p.name.contains('\r'), "name must be sanitized: {:?}", p.name);
+    assert!(p.keys.contains_key("negliza"));
+    assert!(!p.keys.contains_key("bad"), "bidi override must be rejected");
+    assert!(!p.keys.contains_key("عربي"), "non-Latin key must be rejected");
+    let written = p.write();
+    let (p2, _) = crate::profile::Profile::parse(&written).unwrap();
+    assert!(p2.keys.contains_key("negliza"));
+
+    // Save/check oversized file (>4 MiB) is rejected cleanly.
+    std::fs::create_dir_all(&root).unwrap();
+    let big = root.join("big.kanmli");
+    std::fs::write(&big, vec![b'a'; 4 * 1024 * 1024 + 10]).unwrap();
+    let j = s(unsafe { kanmli_check_profile(h.0, cs(big.to_str().unwrap()).as_ptr()) });
+    assert_eq!(field(&j, "ok"), "false", "oversized profile must fail: {j}");
+
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn save_profile_preserves_explicit_override_of_default_words() {
+    let (root, dir) = nested("save-override");
+    let Some(h) = open(Some(&dir)) else { return };
+    set_words(&h, &root.join("w.tsv"), "latin\tarabic\tkind\tdialects\nb3id\tبعيد\tword\tMAG\n");
+    assert_eq!(top_for(&h, "b3id"), "بعيد");
+    assert!(unsafe { kanmli_correct(h.0, cs("b3id").as_ptr(), cs("بعيد").as_ptr(), cs("بعد").as_ptr()) });
+    assert!(unsafe { kanmli_flush(h.0, 500) });
+    assert_eq!(top_for(&h, "b3id"), "بعد");
+
+    let out = root.join("out.kanmli");
+    let listing = root.join("out - listing.txt");
+    let j = s(unsafe {
+        kanmli_save_profile(
+            h.0,
+            cs(out.to_str().unwrap()).as_ptr(),
+            cs(listing.to_str().unwrap()).as_ptr(),
+            cs("Test\nName").as_ptr(),
+        )
+    });
+    assert_eq!(field(&j, "ok"), "true", "{j}");
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.contains("b3id\tبعد\tchosen\t1"), "override missing from profile:\n{text}");
+    assert!(!text.contains("Test\nName"), "newline leaked into profile name:\n{text}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn score_counts_replacement_commit_once_and_layered_sticky_respects_rejection() {
+    let dir = tempdir("score-once");
+    let Some(h) = open(Some(&dir)) else { return };
+    type_word(&h, "9dim");
+    unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) };
+    // Reopen and pick candidate 1 (Route a: replacing last committed word).
+    let j = type_word(&h, "9dim");
+    let alt = items(&j)[1].clone();
+    unsafe { kanmli_reopen(h.0, cs("9dim").as_ptr(), 0) };
+    unsafe { kanmli_commit(h.0, 1, KANMLI_PICK) };
+    assert!(unsafe { kanmli_correct(h.0, cs("9dim").as_ptr(), cs("قدم").as_ptr(), cs(&alt).as_ptr()) });
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!((num(&sc, "committed"), num(&sc, "kept"), num(&sc, "corrected")), (1, 0, 1), "{sc}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Layered::sticky must stop on a higher layer that explicitly rejected a word (even without choice).
+    use t3a_engine::user::{Layered, MemoryUser, UserScorer};
+    let mut base = MemoryUser::new();
+    base.record("k", "ب", 1, true, None);
+    let mut top = MemoryUser::new();
+    top.record_negative("k", "ب");
+    let layered = Layered { layers: &[&top, &base] };
+    assert!(layered.sticky("k").is_none(), "higher layer rejection must block lower layer sticky");
+}
+
+#[test]
+fn standard_mode_preserves_doubled_sun_letter_article_baseline() {
+    let Some(h) = open(None) else { return };
+    unsafe { kanmli_set_dialect(h.0, KANMLI_STANDARD) };
+    assert_eq!(top_for(&h, "ssou9"), "السوق");
+}
+
+#[test]
+fn live_score_counts_kept_immediately_and_survives_flush_and_close() {
+    let dir = tempdir("score-live");
+    let Some(h) = open(Some(&dir)) else { return };
+    for w in ["salam", "daba", "wach"] {
+        type_word(&h, w);
+        let c = s(unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) });
+        assert_eq!(field(&c, "weak"), "true", "{c}");
+    }
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (3, 3, 0, 0),
+        "weak first-choice commits must count as kept immediately: {sc}"
+    );
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (3, 3, 0, 0),
+        "closing must not double-count kept: {sc}"
+    );
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn score_in_place_correction_undoes_optimistic_kept_before_and_after_close() {
+    let dir = tempdir("score-route-b");
+    let Some(h) = open(Some(&dir)) else { return };
+    type_word(&h, "9dim");
+    let c = s(unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) });
+    assert_eq!(field(&c, "weak"), "true", "{c}");
+    let wrong = field(&c, "t").to_string();
+    assert!(unsafe { kanmli_correct(h.0, cs("9dim").as_ptr(), cs(&wrong).as_ptr(), cs("قديم").as_ptr()) });
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (1, 0, 0, 1),
+        "before close: {sc}"
+    );
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (1, 0, 0, 1),
+        "after close: {sc}"
+    );
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn score_weak_replacement_correction_does_not_double_count_or_leave_pending_vote() {
+    let (root, dir) = nested("score-weak-replace");
+    let Some(h) = open(Some(&dir)) else { return };
+    type_word(&h, "9dim");
+    let c1 = s(unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) });
+    assert_eq!(field(&c1, "weak"), "true", "{c1}");
+    let wrong = field(&c1, "t").to_string();
+    assert_ne!(wrong, "قديم");
+
+    // Promote قديم via default words and reopen 9dim (Route c) so a plain-Space commit yields `fin` as weak.
+    set_words(&h, &root.join("w.tsv"), "latin\tarabic\tkind\tdialects\n9dim\tقديم\tword\tMAG\n");
+    unsafe { kanmli_reopen(h.0, cs("9dim").as_ptr(), 0) };
+    let c2 = s(unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) });
+    assert_eq!((field(&c2, "t"), field(&c2, "weak")), ("قديم", "true"), "{c2}");
+
+    assert!(unsafe { kanmli_correct(h.0, cs("9dim").as_ptr(), cs(&wrong).as_ptr(), cs("قديم").as_ptr()) });
+    assert!(
+        unsafe { (*h.0).learner.pending.is_empty() },
+        "replacement weak vote must be cancelled from learner"
+    );
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (1, 0, 0, 1),
+        "before close: {sc}"
+    );
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (1, 0, 0, 1),
+        "after close: {sc}"
+    );
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn score_cancel_weak_then_correct_does_not_double_undo() {
+    let dir = tempdir("score-cancel-weak-correct");
+    let Some(h) = open(Some(&dir)) else { return };
+    let list = type_word(&h, "9dim");
+    let alt = items(&list)[1].clone();
+    let c1 = s(unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) });
+    assert_eq!(field(&c1, "weak"), "true", "{c1}");
+    let wrong = field(&c1, "t").to_string();
+
+    // Mimic Composer::reopenAfterBackspace: cancel weak vote before reopening and replacing.
+    assert!(unsafe { kanmli_cancel_weak(h.0, cs("9dim").as_ptr(), cs(&wrong).as_ptr()) });
+    let sc_mid = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc_mid, "committed"), num(&sc_mid, "kept"), num(&sc_mid, "picked"), num(&sc_mid, "corrected")),
+        (1, 0, 0, 0),
+        "cancel_weak must undo optimistic kept once: {sc_mid}"
+    );
+    unsafe { kanmli_reopen(h.0, cs("9dim").as_ptr(), 0) };
+    unsafe { kanmli_commit(h.0, 1, KANMLI_PICK) };
+    assert!(unsafe { kanmli_correct(h.0, cs("9dim").as_ptr(), cs(&wrong).as_ptr(), cs(&alt).as_ptr()) });
+
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (1, 0, 0, 1),
+        "before close: {sc}"
+    );
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (1, 0, 0, 1),
+        "after close: {sc}"
+    );
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn score_route_c_different_latin_key_cancels_replacement_weak_vote() {
+    let (root, dir) = nested("score-route-c-diff-key");
+    let Some(h) = open(Some(&dir)) else { return };
+
+    type_word(&h, "9dim");
+    let c1 = s(unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) });
+    assert_eq!(field(&c1, "weak"), "true", "{c1}");
+    let wrong = field(&c1, "t").to_string();
+    assert_ne!(wrong, "قديم");
+
+    // Reopen, erase to empty (pop), and retype under a distinct Latin key (`qdim` != `9dim`).
+    set_words(&h, &root.join("w.tsv"), "latin\tarabic\tkind\tdialects\nqdim\tقديم\tword\tMAG\n");
+    unsafe { kanmli_reopen(h.0, cs("9dim").as_ptr(), 0) };
+    for _ in 0..4 {
+        unsafe { kanmli_pop(h.0) };
+    }
+    type_word(&h, "qdim");
+    let c2 = s(unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) });
+    assert_eq!((field(&c2, "key"), field(&c2, "t"), field(&c2, "weak")), ("qdim", "قديم", "true"), "{c2}");
+
+    assert!(unsafe { kanmli_correct(h.0, cs("9dim").as_ptr(), cs(&wrong).as_ptr(), cs("قديم").as_ptr()) });
+    assert!(
+        unsafe { (*h.0).learner.pending.is_empty() },
+        "replacement weak vote under qdim must be cancelled"
+    );
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (1, 0, 0, 1),
+        "before close: {sc}"
+    );
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (1, 0, 0, 1),
+        "after close: {sc}"
+    );
+    let kinds = journal_kinds(&dir);
+    assert!(
+        !kinds.iter().any(|(k, l, w)| *k == 7 && l == "qdim" && w == "قديم"),
+        "stale weak vote for (qdim, قديم) leaked into journal: {kinds:?}"
+    );
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn flush_returns_at_once_after_the_journal_was_compacted() {
+    let dir = tempdir("flush-after-compact");
+    let Some(h) = open(Some(&dir)) else { return };
+    // Push >256 KiB (2,048 x 128 B records) so the writer compacts and truncates journal.t3j.
+    let store = unsafe { (*h.0).store.as_ref().unwrap() };
+    for i in 0..2_100u32 {
+        store.record_confirm(&format!("w{i}"), "سلام", None);
+    }
+    assert!(unsafe { kanmli_flush(h.0, 5000) }, "flush during compaction must succeed");
+    assert!(dir.join("snapshot.t3u").exists(), "compaction should have created snapshot.t3u");
+    let jlen = std::fs::metadata(dir.join("journal.t3j")).map(|m| m.len()).unwrap_or(0);
+    assert!(jlen < 256 * 1024, "journal.t3j should have been truncated by compaction (got {jlen})");
+
+    // Subsequent flush must return promptly instead of waiting out its full timeout.
+    store.record_confirm("after", "دابا", None);
+    let t0 = Instant::now();
+    assert!(unsafe { kanmli_flush(h.0, 1000) }, "flush after compaction must return true");
+    let elapsed = t0.elapsed();
+    assert!(elapsed.as_millis() < 300, "flush after compaction took too long: {elapsed:?}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forget_and_flush_in_read_only_dir_do_not_resurrect_word() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestorePerms(PathBuf, std::fs::Permissions);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+        let dir = tempdir("forget-ro-dir");
+        let Some(h) = open(Some(&dir)) else { return };
+        let stock = top_for(&h, "salam");
+        let second = learn_second(&h, "salam");
+        assert_ne!(second, stock);
+        assert!(unsafe { kanmli_flush(h.0, 1000) });
+        let journal = dir.join("journal.t3j");
+        assert!(journal.exists(), "journal.t3j should exist before chmod");
+
+        let orig_dir_perms = std::fs::metadata(&dir).unwrap().permissions();
+        let _restore = RestorePerms(dir.clone(), orig_dir_perms);
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        unsafe { kanmli_forget(h.0) };
+        let flushed = unsafe { kanmli_flush(h.0, 1000) };
+        drop(h);
+
+        let h2 = open(Some(&dir)).unwrap();
+        let after = top_for(&h2, "salam");
+        let recent = s(unsafe { kanmli_recent(h2.0, 5) });
+        drop(h2);
+        // Durability contract: if flush reports success, the word must stay forgotten across restart.
+        if flushed {
+            assert_eq!(after, stock, "forget+flush reported success yet forgotten word returned: {after} (recent={recent})");
+            assert_eq!(recent, "[]", "forgotten word returned in recent after restart: {recent}");
+        }
+        // Also verify un-writable journal + read-only dir reports flush failure instead of true.
+        let orig_j_perms = std::fs::metadata(&journal).unwrap().permissions();
+        let _restore_j = RestorePerms(journal.clone(), orig_j_perms);
+        let h3 = open(Some(&dir)).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o555);
+        let _ = learn_second(&h3, "salam");
+        assert!(unsafe { kanmli_flush(h3.0, 1000) });
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o444)).unwrap();
+        unsafe { kanmli_forget(h3.0) };
+        assert!(
+            !unsafe { kanmli_flush(h3.0, 1000) },
+            "flush must return false when both dir and journal are read-only"
+        );
+        drop(h3);
+        drop(_restore_j);
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn compaction_in_read_only_dir_preserves_journal_and_reports_flush_failure() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestorePerms(PathBuf, std::fs::Permissions);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+        let dir = tempdir("compact-ro-dir");
+        let Some(h) = open(Some(&dir)) else { return };
+        let store = unsafe { (*h.0).store.as_ref().unwrap() };
+        // Fill to exactly 256 KiB (2,048 x 128 B = 262,144 B) so the next record exceeds COMPACT_AT_BYTES.
+        for i in 0..2_048u32 {
+            store.record_confirm(&format!("k{i}"), "سلام", None);
+        }
+        assert!(unsafe { kanmli_flush(h.0, 5000) });
+        let journal = dir.join("journal.t3j");
+        let len_before = std::fs::metadata(&journal).unwrap().len();
+        assert_eq!(len_before, 2_048 * 128);
+
+        let orig_dir_perms = std::fs::metadata(&dir).unwrap().permissions();
+        let _restore = RestorePerms(dir.clone(), orig_dir_perms);
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Next record pushes journal past 256 KiB, triggering compaction against the read-only dir.
+        store.record_confirm("trigger", "دابا", None);
+        assert!(
+            !unsafe { kanmli_flush(h.0, 2000) },
+            "flush must report false when compaction fails in a read-only directory"
+        );
+        let len_after = std::fs::metadata(&journal).unwrap().len();
+        assert_eq!(
+            len_after,
+            len_before + 128,
+            "journal.t3j must not be truncated or cleared when compaction fails"
+        );
+        assert!(!dir.join("snapshot.t3u").exists(), "no partial snapshot should exist");
+        drop(h);
+
+        // Reload must still replay all 2,048 entries from the intact journal.
+        let h2 = open(Some(&dir)).unwrap();
+        assert_eq!(top_for(&h2, "trigger"), "دابا");
+        drop(h2);
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn score_editing_first_9dim_preserves_second_commit_and_explicit_pick() {
+    let dir = tempdir("score-dup-9dim");
+    let Some(h) = open(Some(&dir)) else { return };
+    // Commit #1: plain Space on `9dim` -> weak first suggestion (`wrong`).
+    type_word(&h, "9dim");
+    let c1 = s(unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) });
+    assert_eq!(field(&c1, "weak"), "true", "{c1}");
+    let wrong = field(&c1, "t").to_string();
+    assert_ne!(wrong, "قديم");
+
+    // Commit #2: type `9dim` again and explicitly pick `قديم`.
+    let j2 = type_word(&h, "9dim");
+    let pick_idx = items(&j2)
+        .iter()
+        .position(|w| w == "قديم")
+        .expect("قديم must be in candidate list for 9dim");
+    assert!(pick_idx > 0, "precondition: قديم is not rank 0 yet: {j2}");
+    let c2 = s(unsafe { kanmli_commit(h.0, pick_idx as u32, KANMLI_PICK) });
+    assert_eq!((field(&c2, "t"), field(&c2, "weak")), ("قديم", "false"), "{c2}");
+
+    // Edit commit #1 (in place) from `wrong` to `قديم`.
+    assert!(unsafe { kanmli_correct(h.0, cs("9dim").as_ptr(), cs(&wrong).as_ptr(), cs("قديم").as_ptr()) });
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (2, 0, 1, 1),
+        "before close: editing first 9dim must preserve second commit and explicit pick: {sc}"
+    );
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected")),
+        (2, 0, 1, 1),
+        "after close: {sc}"
+    );
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }

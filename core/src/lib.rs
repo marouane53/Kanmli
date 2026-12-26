@@ -17,31 +17,35 @@
 //!
 //! JSON shapes:
 //! - list: `{"raw":"salam","key":"salam","dialect":"MAG","accepted":true,"sel":0,"items":[{"t":"سلام","k":"Word"},…]}`
-//!   (the raw-Latin candidate is always the last item; `items` is empty when nothing is being typed)
+//!   (the raw-Latin candidate is usually the last item, or index `0` when Latin was previously chosen for that spelling; `items` is empty when nothing is being typed)
 //! - commit: `{"t":"سلام","space":true,"latin":"salam","rank":0,"arabic":true,"kind":"Word"}`
 
 use std::ffi::{c_char, CStr, CString};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 mod learn;
 pub mod profile;
 pub mod score;
 pub mod words;
 
-use std::sync::Arc;
 use t3a_engine::align::{align, disagreements, Habits};
 use t3a_engine::dialect::{argmax, fixed_profile, Dialect, DEFAULT_PRIOR};
-use t3a_engine::shortcuts::Shortcuts;
-use t3a_engine::journal::RECORD_SIZE;
 use t3a_engine::session::CandidateKind;
+use t3a_engine::shortcuts::Shortcuts;
 use t3a_engine::user::MemoryUser;
 use t3a_engine::{
-    CommitHow, Engine, EngineSettings, InputChar, NoUser, Session, Trailing,
-    UserScorer, UserStore,
+    CommitHow, Engine, EngineSettings, InputChar, NoUser, Session, Trailing, UserScorer, UserStore,
 };
 use profile::{How, Profile};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How a word is committed (`kanmli_commit`'s `how`).
 pub const KANMLI_SPACE: u32 = 0;
@@ -80,7 +84,6 @@ pub fn fixed_dialect(d: u32) -> Option<Dialect> {
     }
 }
 
-const JOURNAL: &str = "journal.t3j";
 /// The base profile in the user folder, and the marker left when a bundled base was removed.
 const BASE_FILE: &str = "base.kanmli";
 /// The base file's name before version 0.4 (still read; replaced when the base changes).
@@ -99,6 +102,16 @@ enum BaseSource {
 }
 
 /// One typing session over a shared engine, with its learning store.
+/// The last committed word's score contribution, so a reopened replacement commit (Route a/c) is
+/// not double-counted in `score.tsv` (and its pending weak vote can be cancelled under its own key).
+struct LastCommitScore {
+    key: String,
+    word: String,
+    bucket: usize,
+    was_weak: bool,
+    after_reopen: bool,
+}
+
 pub struct Kanmli {
     engine: &'static Engine,
     session: Session<'static>,
@@ -108,9 +121,10 @@ pub struct Kanmli {
     dialect: u32,
     /// The last two committed Arabic words (context for the bigram), nearest last.
     recent: Vec<String>,
-    /// Journal records this handle sent to the store's writer thread, and the journal length at open.
-    sent: u64,
-    journal_at_open: u64,
+    last_commit_score: Option<LastCommitScore>,
+    /// True between `reopen()` and the next `commit()` (distinguishes Route a/c replacements from
+    /// an unrelated later commit followed by an in-place edit of an earlier word).
+    reopened_pending: bool,
     accepted: bool,
     sel: usize,
     out: CString,
@@ -157,7 +171,8 @@ fn json_str(out: &mut String, s: &str) {
 }
 
 fn is_arabic(s: &str) -> bool {
-    s.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c))
+    s.chars()
+        .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c) || ('\u{0750}'..='\u{077F}').contains(&c))
 }
 
 fn settings_for(dialect: u32, habits: &Habits) -> EngineSettings {
@@ -198,7 +213,11 @@ impl Kanmli {
     }
 
     fn set_out(&mut self, s: String) -> *const c_char {
-        self.out = CString::new(s.replace('\0', "")).unwrap_or_default();
+        self.out = if s.as_bytes().contains(&0) {
+            CString::new(s.replace('\0', "")).unwrap_or_default()
+        } else {
+            CString::new(s).unwrap_or_default()
+        };
         self.out.as_ptr()
     }
 
@@ -233,7 +252,12 @@ impl Kanmli {
         }
         let latin = list.raw.clone();
         let top = list.items.first().map(|c| c.text.clone());
-        let raw_index = list.items.len() - 1;
+        let top_is_raw = list.items.first().is_some_and(|x| x.kind == CandidateKind::RawLatin);
+        let raw_index = list
+            .items
+            .iter()
+            .position(|c| c.kind == CandidateKind::RawLatin)
+            .unwrap_or(list.items.len() - 1);
         let (index, engine_how) = match how {
             KANMLI_ENTER => (index, CommitHow::Enter),
             KANMLI_PUNCT => (index, CommitHow::Punctuation),
@@ -249,25 +273,35 @@ impl Kanmli {
         let mut weak = false;
         if self.learning && c.learnable && !c.key.is_empty() && self.store.is_some() {
             if explicit {
-                let rejected = if c.rank > 0 { top.as_deref() } else { None };
+                let rejected = if c.rank > 0 && !top_is_raw {
+                    top.as_deref()
+                } else {
+                    None
+                };
                 self.learner.cancel(&c.key, &c.shown);
                 if let Some(store) = &self.store {
-                    self.sent += store.record_confirm(&c.key, &c.shown, rejected);
+                    store.record_confirm(&c.key, &c.shown, rejected);
                 }
                 self.learn_habit(&c.key, &c.shown, rejected);
-            } else {
+            } else if c.kind != CandidateKind::RawLatin {
                 weak = true;
                 self.learner.queue(&c.key, &c.shown);
             }
         }
         let arabic = is_arabic(&c.text);
+        let after_reopen = std::mem::take(&mut self.reopened_pending);
+        self.last_commit_score = None;
         if self.learning && c.learnable && arabic && !c.key.is_empty() {
             self.score.add(score::COMMITTED);
-            if c.rank > 0 {
-                self.score.add(score::PICKED);
-            } else if !weak {
-                self.score.add(score::KEPT);
-            }
+            let bucket = if c.rank > 0 { score::PICKED } else { score::KEPT };
+            self.score.add(bucket);
+            self.last_commit_score = Some(LastCommitScore {
+                key: c.key.clone(),
+                word: c.text.clone(),
+                bucket,
+                was_weak: c.rank == 0 && weak,
+                after_reopen,
+            });
         }
         self.write_settled(false);
         if arabic {
@@ -297,12 +331,9 @@ impl Kanmli {
     /// Write the weak votes that left the correction window (all of them with `all`).
     fn write_settled(&mut self, all: bool) {
         let settled = self.learner.take_settled(all);
-        for _ in &settled {
-            self.score.add(score::KEPT);
-        }
         if let Some(store) = &self.store {
             for p in settled {
-                self.sent += store.record_weak(&p.key, &p.word);
+                store.record_weak(&p.key, &p.word);
             }
         }
     }
@@ -370,15 +401,29 @@ impl Kanmli {
 
     /// A correction: the word committed for `key` was `wrong`; the user ended with `fin`.
     fn correct(&mut self, key: &str, wrong: &str, fin: &str) -> bool {
-        if !self.learning || key.is_empty() || !learn::is_plausible_correction(wrong, fin) {
+        if !self.learning || key.is_empty() || key.len() > 32 || !learn::is_plausible_correction(wrong, fin) {
             return false;
         }
         let Some(store) = &self.store else {
             return false;
         };
-        self.learner.cancel(key, wrong);
-        self.sent += store.record_confirm(key, fin, Some(wrong));
+        let canceled_wrong = self.learner.cancel(key, wrong);
+        if canceled_wrong {
+            self.score.undo(score::KEPT);
+        }
+        store.record_confirm(key, fin, Some(wrong));
         self.learn_habit(key, fin, Some(wrong));
+        // Only fold `last_commit_score` when the commit replaced a reopened word (Route a/c), so
+        // editing an earlier word never steals a separate later commit that happens to equal `fin`.
+        if let Some(last) = self.last_commit_score.take() {
+            if last.after_reopen && last.word == fin && wrong != fin {
+                self.score.undo(score::COMMITTED);
+                self.score.undo(last.bucket);
+                if last.was_weak {
+                    self.learner.cancel(&last.key, fin);
+                }
+            }
+        }
         self.score.add(score::CORRECTED);
         true
     }
@@ -450,6 +495,7 @@ impl Kanmli {
         let user = scorer(&self.store, &self.words_layer);
         self.session.restore(latin, user);
         self.accepted = true;
+        self.reopened_pending = true;
         self.sel = rank.min(self.session.candidates().items.len().saturating_sub(1));
         self.list_json()
     }
@@ -469,7 +515,8 @@ impl Kanmli {
         }
     }
 
-    /// Build the default-words layer for the current dialect (in automatic: the dialect guessed so far).
+    /// Build the default-words layer for the current dialect (once; stored in `store` if present,
+    /// else in `words_layer`).
     fn refresh_words(&mut self) {
         let d = argmax(&self.session.dialect());
         if self.words_dialect == Some(d) {
@@ -478,9 +525,11 @@ impl Kanmli {
         self.words_dialect = Some(d);
         let layer = (!self.words.is_empty()).then(|| self.words.for_dialect(d));
         if let Some(store) = &self.store {
-            store.set_defaults((!self.words.is_empty()).then(|| self.words.for_dialect(d)));
+            store.set_defaults(layer);
+            self.words_layer = None;
+        } else {
+            self.words_layer = layer;
         }
-        self.words_layer = layer;
     }
 
     /// Use the default word list in `text` (rows with problems are left out). Returns the rows used.
@@ -491,26 +540,11 @@ impl Kanmli {
         self.words.rows.len()
     }
 
-    /// Wait (at most `timeout`) until the store's writer thread has appended what this handle sent.
+    /// Wait (at most `timeout`) until the store's writer thread has processed every prior command.
     fn flush(&self, timeout: Duration) -> bool {
-        let Some(store) = &self.store else {
-            return true;
-        };
-        let path = store.dir().join(JOURNAL);
-        let want = self.journal_at_open + self.sent * RECORD_SIZE as u64;
-        let start = Instant::now();
-        let mut last = 0u64;
-        loop {
-            let len = std::fs::metadata(&path).map_or(0, |m| m.len());
-            // A shorter journal means a compaction ran: everything before it is in the snapshot.
-            if len >= want || len < last {
-                return true;
-            }
-            last = len;
-            if start.elapsed() >= timeout {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        match &self.store {
+            Some(store) => store.flush(timeout),
+            None => true,
         }
     }
 }
@@ -519,11 +553,57 @@ fn io_err(msg: &str) -> std::io::Error {
     std::io::Error::other(msg.to_string())
 }
 
-/// Write `text` to `path` through a temporary file in the same folder.
+/// Read a regular file up to `max_bytes` (refuses directories, FIFOs, and oversized files).
+fn read_file_limited(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let f = File::open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io_err("not a regular file"));
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io_err("the file is too large"));
+    }
+    Ok(buf)
+}
+
+fn read_text_limited(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = read_file_limited(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| io_err(&e.to_string()))
+}
+
+/// Write `bytes` to `path` atomically through a unique exclusive temp file in the same folder.
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("kanmli");
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp-kanmli", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Write `text` to `path` through a unique exclusive temp file in the same folder.
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp-kanmli");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    write_bytes_atomic(path, text.as_bytes())
 }
 
 /// Writing profiles and the base layer (see `profile.rs`).
@@ -541,7 +621,7 @@ impl Kanmli {
             _ => (None, BaseSource::None),
         };
         let parsed = path
-            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|p| read_text_limited(&p, profile::MAX_PROFILE_BYTES).ok())
             .and_then(|t| Profile::parse(&t).ok())
             .map(|(p, _)| p)
             .filter(|p| !p.is_empty());
@@ -550,25 +630,6 @@ impl Kanmli {
             store.set_base(parsed.as_ref().map(Profile::to_memory_user));
         }
         self.base = parsed;
-    }
-
-    /// The stock engine's first suggestion for `key` (no learning, no context), in Darija and in standard Arabic.
-    fn stock_tops(&self, key: &str) -> [Option<String>; 2] {
-        let mut out: [Option<String>; 2] = [None, None];
-        for (i, (p, d)) in [(KANMLI_DARIJA, Dialect::Mag), (KANMLI_STANDARD, Dialect::Msa)].into_iter().enumerate() {
-            let mut s = Session::new(self.engine, settings_for(p, &Habits::default()));
-            s.set_dialect(fixed_profile(d));
-            for c in key.chars() {
-                s.push(InputChar::new(c), &NoUser);
-            }
-            out[i] = s
-                .candidates()
-                .items
-                .first()
-                .filter(|c| c.kind != CandidateKind::RawLatin)
-                .map(|c| c.text.clone());
-        }
-        out
     }
 
     /// True if `word` is in the model's dictionary.
@@ -583,14 +644,39 @@ impl Kanmli {
             .is_some_and(|n| nodes.get(n as usize).is_some_and(|x| x.word > 0))
     }
 
-    /// What was learned on this Mac that differs from the stock engine (and from the base).
+    /// What was learned on this Mac that differs from the stock engine + default word list (and from
+    /// the base). Reuses two sessions with `restore()` instead of pushing char-by-char per key.
     fn personal_profile(&self) -> Profile {
         let Some(store) = &self.store else {
             return Profile::default();
         };
         let base = self.base.as_ref();
+        let mag_words = (!self.words.is_empty()).then(|| self.words.for_dialect(Dialect::Mag));
+        let msa_words = (!self.words.is_empty()).then(|| self.words.for_dialect(Dialect::Msa));
+        let mut mag_s = Session::new(self.engine, settings_for(KANMLI_DARIJA, &Habits::default()));
+        mag_s.set_dialect(fixed_profile(Dialect::Mag));
+        let mut msa_s = Session::new(self.engine, settings_for(KANMLI_STANDARD, &Habits::default()));
+        msa_s.set_dialect(fixed_profile(Dialect::Msa));
+        let mut tops = |key: &str| -> [Option<String>; 2] {
+            let mut out: [Option<String>; 2] = [None, None];
+            let pairs = [
+                (&mut mag_s, mag_words.as_ref().map_or(&NoUser as &dyn UserScorer, |w| w)),
+                (&mut msa_s, msa_words.as_ref().map_or(&NoUser as &dyn UserScorer, |w| w)),
+            ];
+            for (i, (s, scorer)) in pairs.into_iter().enumerate() {
+                s.restore(key, scorer);
+                out[i] = s
+                    .candidates()
+                    .items
+                    .first()
+                    .filter(|c| c.kind != CandidateKind::RawLatin)
+                    .map(|c| c.text.clone());
+                s.reset();
+            }
+            out
+        };
         store
-            .with_model(|u| Profile::from_user(u, base, &mut |k| self.stock_tops(k)))
+            .with_model(|u| Profile::from_user(u, base, &mut tops))
             .unwrap_or_default()
     }
 
@@ -616,7 +702,8 @@ impl Kanmli {
         self.write_settled(false);
         self.flush(Duration::from_millis(500));
         let _ = self.score.save();
-        let root = dir.parent().unwrap_or(&dir).join("backups");
+        let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(&dir);
+        let root = parent.join("backups");
         let stamp = self.local_stamp();
         let mut target = root.join(format!("user-{stamp}"));
         let mut n = 2;
@@ -625,9 +712,26 @@ impl Kanmli {
             n += 1;
         }
         std::fs::create_dir_all(&target)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700));
+        }
         for e in std::fs::read_dir(&dir)?.flatten() {
+            let fname = e.file_name();
+            let name = fname.to_string_lossy();
+            if name == "compact.lock" || name.contains(".tmp") || name == ".DS_Store" {
+                continue;
+            }
             if e.file_type().is_ok_and(|t| t.is_file()) {
-                std::fs::copy(e.path(), target.join(e.file_name()))?;
+                let dst = target.join(&fname);
+                std::fs::copy(e.path(), &dst)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+                }
             }
         }
         let mut all: Vec<PathBuf> = std::fs::read_dir(&root)?
@@ -646,15 +750,15 @@ impl Kanmli {
     /// Save how this person writes to `path` (and a listing to read before sharing).
     fn save_profile(&self, path: &Path, listing: Option<&Path>, name: &str) -> std::io::Result<Profile> {
         let mut p = self.writing();
-        p.name = name.trim().to_string();
+        p.name = profile::sanitize_name(name);
         if p.is_empty() {
             return Err(io_err("nothing learned yet that differs from Kanmli's own suggestions"));
         }
-        write_atomic(path, &p.write())?;
         if let Some(l) = listing {
             let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("the profile");
-            std::fs::write(l, p.listing(&Profile::note_for_owner(file), &|w| self.in_dictionary(w)))?;
+            write_atomic(l, &p.listing(&Profile::note_for_owner(file), &|w| self.in_dictionary(w)))?;
         }
+        write_atomic(path, &p.write())?;
         Ok(p)
     }
 
@@ -683,9 +787,9 @@ impl Kanmli {
     }
 
     /// Load a profile file as the base (replacing the current one) or into the personal learning.
-    fn load_profile(&mut self, path: &Path, as_base: bool) -> std::io::Result<Profile> {
-        let text = std::fs::read_to_string(path)?;
-        let (mut p, _) = Profile::parse(&text).map_err(|e| io_err(&e))?;
+    fn load_profile(&mut self, path: &Path, as_base: bool) -> std::io::Result<(Profile, usize)> {
+        let text = read_text_limited(path, profile::MAX_PROFILE_BYTES)?;
+        let (mut p, skipped) = Profile::parse(&text).map_err(|e| io_err(&e))?;
         if p.is_empty() {
             return Err(io_err("this writing profile has no entries"));
         }
@@ -695,34 +799,34 @@ impl Kanmli {
         self.backup()?;
         if as_base {
             if p.name.is_empty() {
-                p.name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Writing profile").to_string();
+                p.name = profile::sanitize_name(
+                    path.file_stem().and_then(|s| s.to_str()).unwrap_or("Writing profile"),
+                );
             }
             self.write_base(&p)?;
         } else if let Some(store) = &self.store {
-            let mut sent = 0;
             for (k, list) in &p.keys {
                 for e in list.iter().filter(|e| matches!(e.how, How::Chosen | How::Latin)).rev() {
                     let w = if e.how == How::Latin { t3a_engine::user::RAW_LATIN } else { e.word.as_str() };
                     for _ in 0..e.strength {
-                        sent += store.record_confirm(k, w, None);
+                        store.record_confirm(k, w, None);
                     }
                 }
                 for e in list.iter().filter(|e| e.how == How::Often) {
                     for _ in 0..e.strength * profile::OFTEN_MIN {
-                        sent += store.record_weak(k, &e.word);
+                        store.record_weak(k, &e.word);
                     }
                 }
                 for e in list.iter().filter(|e| e.how == How::Rejected) {
                     for _ in 0..e.strength {
-                        sent += store.record_negative(k, &e.word);
+                        store.record_negative(k, &e.word);
                     }
                 }
             }
-            self.sent += sent;
-            self.flush(Duration::from_millis(1000));
+            store.flush(Duration::from_millis(1000));
             self.rebuild_habits();
         }
-        Ok(p)
+        Ok((p, skipped))
     }
 
     /// Remove the base (after a backup). A base packaged in the app stays off from then on.
@@ -790,7 +894,7 @@ impl Kanmli {
         j
     }
 
-    fn score_json(&self, days: u32) -> String {
+    fn score_json(&mut self, days: u32) -> String {
         let t = self.score.totals(days as i64);
         format!(
             "{{\"committed\":{},\"kept\":{},\"picked\":{},\"corrected\":{}}}",
@@ -877,7 +981,7 @@ impl Kanmli {
     }
 
     pub fn load_profile_pub(&mut self, path: &Path, as_base: bool) -> std::io::Result<Profile> {
-        self.load_profile(path, as_base)
+        self.load_profile(path, as_base).map(|(p, _)| p)
     }
 }
 
@@ -891,6 +995,10 @@ impl Kanmli {
             None => engine_for(model)?,
             Some(p) => {
                 let file = t3a_data::DataFile::open(model).ok()?;
+                // Validate header/sections before leaking the memory mapping.
+                if file.view().is_err() {
+                    return None;
+                }
                 let file: &'static t3a_data::DataFile = Box::leak(Box::new(file));
                 let mut e = Engine::new(file.view().ok()?).ok()?;
                 let mut params = e.params().clone();
@@ -906,8 +1014,8 @@ impl Kanmli {
             learning: false,
             dialect: KANMLI_DARIJA,
             recent: Vec::new(),
-            sent: 0,
-            journal_at_open: 0,
+            last_commit_score: None,
+            reopened_pending: false,
             accepted: true,
             sel: 0,
             out: CString::default(),
@@ -959,16 +1067,25 @@ fn engine_for(model: &Path) -> Option<&'static Engine> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static ENGINES: OnceLock<Mutex<HashMap<PathBuf, &'static Engine>>> = OnceLock::new();
+    let key = std::fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
     let map = ENGINES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = map.lock().ok()?;
-    if let Some(e) = map.get(model) {
+    if let Ok(guard) = map.lock() {
+        if let Some(e) = guard.get(&key) {
+            return Some(e);
+        }
+    }
+    let file = t3a_data::DataFile::open(&key).ok()?;
+    // Validate header/sections before leaking so invalid model files do not leak mappings permanently.
+    if file.view().is_err() {
+        return None;
+    }
+    let mut guard = map.lock().ok()?;
+    if let Some(e) = guard.get(&key) {
         return Some(e);
     }
-    let file = t3a_data::DataFile::open(model).ok()?;
     let file: &'static t3a_data::DataFile = Box::leak(Box::new(file));
-    let view = file.view().ok()?;
-    let engine: &'static Engine = Box::leak(Box::new(Engine::new(view).ok()?));
-    map.insert(model.to_path_buf(), engine);
+    let engine: &'static Engine = Box::leak(Box::new(Engine::new(file.view().ok()?).ok()?));
+    guard.insert(key, engine);
     Some(engine)
 }
 
@@ -982,6 +1099,23 @@ unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
     }
     // SAFETY: the caller passes a NUL-terminated string (documented on each function).
     unsafe { CStr::from_ptr(p) }.to_str().ok()
+}
+
+unsafe fn cpath(p: *const c_char) -> Option<PathBuf> {
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: the caller passes a NUL-terminated path (documented on each function).
+    let bytes = unsafe { CStr::from_ptr(p) }.to_bytes();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(PathBuf::from)
+    }
 }
 
 unsafe fn handle<'a>(kn: *mut Kanmli) -> Option<&'a mut Kanmli> {
@@ -1004,20 +1138,26 @@ fn empty() -> *const c_char {
 #[no_mangle]
 pub unsafe extern "C" fn kanmli_open(model_path: *const c_char, user_dir: *const c_char) -> *mut Kanmli {
     guard(std::ptr::null_mut(), || {
-        let Some(model) = (unsafe { cstr(model_path) }) else {
+        let Some(model) = (unsafe { cpath(model_path) }) else {
             return std::ptr::null_mut();
         };
-        let Some(engine) = engine_for(Path::new(model)) else {
+        let Some(engine) = engine_for(&model) else {
             return std::ptr::null_mut();
         };
         // Records written before Kanmli 0.2 are read with the weak/explicit rule (`legacy_weak`).
-        let dir = unsafe { cstr(user_dir) }.map(PathBuf::from);
+        let dir = unsafe { cpath(user_dir) };
+        if let Some(ref d) = dir {
+            if !d.exists() && std::fs::create_dir_all(d).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
         let store = dir
             .as_ref()
             .and_then(|d| UserStore::open_with(d, false, true).ok());
-        let journal_at_open = store.as_ref().map_or(0, |s| {
-            std::fs::metadata(s.dir().join(JOURNAL)).map_or(0, |m| m.len())
-        });
         let mut kn = Kanmli {
             engine,
             session: Session::new(engine, settings_for(KANMLI_DARIJA, &Habits::default())),
@@ -1025,8 +1165,8 @@ pub unsafe extern "C" fn kanmli_open(model_path: *const c_char, user_dir: *const
             learning: true,
             dialect: KANMLI_DARIJA,
             recent: Vec::new(),
-            sent: 0,
-            journal_at_open,
+            last_commit_score: None,
+            reopened_pending: false,
             accepted: true,
             sel: 0,
             out: CString::default(),
@@ -1152,6 +1292,7 @@ pub unsafe extern "C" fn kanmli_reset(kn: *mut Kanmli) {
     if let Some(kn) = unsafe { handle(kn) } {
         guard((), || {
             kn.session.reset();
+            kn.reopened_pending = false;
             kn.sel = 0;
         })
     }
@@ -1165,6 +1306,7 @@ pub unsafe extern "C" fn kanmli_reset(kn: *mut Kanmli) {
 pub unsafe extern "C" fn kanmli_clear_context(kn: *mut Kanmli) {
     if let Some(kn) = unsafe { handle(kn) } {
         kn.recent.clear();
+        kn.reopened_pending = false;
     }
 }
 
@@ -1200,14 +1342,14 @@ pub unsafe extern "C" fn kanmli_set_default_words(kn: *mut Kanmli, path: *const 
     let Some(kn) = (unsafe { handle(kn) }) else {
         return -1;
     };
-    let path = unsafe { cstr(path) }.map(PathBuf::from);
     guard(-1, || {
-        let text = match path.map(std::fs::read_to_string) {
+        let path = unsafe { cpath(path) };
+        let text = match path.map(|p| read_text_limited(&p, words::MAX_WORDS_BYTES)) {
             None => Ok(String::new()),
             Some(r) => r,
         };
         match text {
-            Ok(t) => kn.set_words(&t) as i32,
+            Ok(t) => i32::try_from(kn.set_words(&t)).unwrap_or(i32::MAX),
             Err(_) => {
                 kn.set_words("");
                 -1
@@ -1225,8 +1367,10 @@ pub unsafe extern "C" fn kanmli_default_words_info(kn: *mut Kanmli) -> *const c_
     let Some(kn) = (unsafe { handle(kn) }) else {
         return empty();
     };
-    let (w, n) = kn.words.counts();
-    kn.set_out(format!("{{\"words\":{w},\"names\":{n}}}"))
+    guard(empty(), || {
+        let (w, n) = kn.words.counts();
+        kn.set_out(format!("{{\"words\":{w},\"names\":{n}}}"))
+    })
 }
 
 /// Turn learning from commits on or off (what was learned keeps being used for ranking).
@@ -1250,10 +1394,11 @@ pub unsafe extern "C" fn kanmli_forget(kn: *mut Kanmli) {
         guard((), || {
             if let Some(store) = &kn.store {
                 store.wipe();
-                kn.sent += 1;
             }
             kn.recent.clear();
             kn.learner.pending.clear();
+            kn.reopened_pending = false;
+            kn.last_commit_score = None;
             kn.rebuild_habits();
         })
     }
@@ -1265,12 +1410,13 @@ pub unsafe extern "C" fn kanmli_forget(kn: *mut Kanmli) {
 /// `kn` is NULL or a live pointer from `kanmli_open`.
 #[no_mangle]
 pub unsafe extern "C" fn kanmli_flush(kn: *mut Kanmli, timeout_ms: u32) -> bool {
-    unsafe { handle(kn) }.is_none_or(|l| {
-        guard(false, || {
-            l.write_settled(false);
-            let _ = l.score.save();
-            l.flush(Duration::from_millis(timeout_ms as u64))
-        })
+    let Some(l) = (unsafe { handle(kn) }) else {
+        return false;
+    };
+    guard(false, || {
+        l.write_settled(false);
+        let _ = l.score.save();
+        l.flush(Duration::from_millis(timeout_ms as u64))
     })
 }
 
@@ -1280,17 +1426,16 @@ pub unsafe extern "C" fn kanmli_flush(kn: *mut Kanmli, timeout_ms: u32) -> bool 
 /// `kn` is NULL or a live pointer from `kanmli_open`; `path` is a NUL-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn kanmli_export(kn: *mut Kanmli, path: *const c_char) -> bool {
-    let (Some(kn), Some(path)) = (unsafe { handle(kn) }, unsafe { cstr(path) }) else {
+    let (Some(kn), Some(path)) = (unsafe { handle(kn) }, unsafe { cpath(path) }) else {
         return false;
     };
     guard(false, || {
-        kn.flush(Duration::from_millis(500));
         let Some(store) = &kn.store else {
             return false;
         };
         store
             .export(None)
-            .and_then(|b| std::fs::write(path, b))
+            .and_then(|b| write_bytes_atomic(&path, &b))
             .is_ok()
     })
 }
@@ -1301,14 +1446,14 @@ pub unsafe extern "C" fn kanmli_export(kn: *mut Kanmli, path: *const c_char) -> 
 /// `kn` is NULL or a live pointer from `kanmli_open`; `path` is a NUL-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn kanmli_import(kn: *mut Kanmli, path: *const c_char) -> i32 {
-    let (Some(kn), Some(path)) = (unsafe { handle(kn) }, unsafe { cstr(path) }) else {
+    let (Some(kn), Some(path)) = (unsafe { handle(kn) }, unsafe { cpath(path) }) else {
         return -1;
     };
     guard(-1, || {
         let Some(store) = &kn.store else {
             return -1;
         };
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(bytes) = read_file_limited(&path, MAX_IMPORT_BYTES) else {
             return -1;
         };
         let Ok(file) = t3a_engine::learning_file::decode(&bytes) else {
@@ -1316,9 +1461,8 @@ pub unsafe extern "C" fn kanmli_import(kn: *mut Kanmli, path: *const c_char) -> 
         };
         match store.import(&file, false) {
             Ok(n) => {
-                kn.sent += n as u64;
                 kn.rebuild_habits();
-                n as i32
+                i32::try_from(n).unwrap_or(i32::MAX)
             }
             Err(_) => -1,
         }
@@ -1360,7 +1504,13 @@ pub unsafe extern "C" fn kanmli_cancel_weak(kn: *mut Kanmli, key: *const c_char,
         return false;
     };
     let (k, w) = (k.to_string(), w.to_string());
-    guard(false, || kn.learner.cancel(&k, &w))
+    guard(false, || {
+        let canceled = kn.learner.cancel(&k, &w);
+        if canceled {
+            kn.score.undo(score::KEPT);
+        }
+        canceled
+    })
 }
 
 /// Letters to offer for `latin` (1–2 characters) typed inside an Arabic word. `pos`: 0 the word
@@ -1406,7 +1556,7 @@ pub unsafe extern "C" fn kanmli_forget_item(kn: *mut Kanmli, latin: *const c_cha
         let w = if w.is_empty() { t3a_engine::user::RAW_LATIN.to_string() } else { w };
         kn.learner.cancel(&l, &w);
         if let Some(store) = &kn.store {
-            kn.sent += store.forget(&l, &w);
+            store.forget(&l, &w);
         }
         kn.rebuild_habits();
     })
@@ -1433,10 +1583,12 @@ pub unsafe extern "C" fn kanmli_set_bundled_base(kn: *mut Kanmli, path: *const c
     let Some(kn) = (unsafe { handle(kn) }) else {
         return;
     };
-    let p = unsafe { cstr(path) }.map(PathBuf::from);
     guard((), || {
+        let p = unsafe { cpath(path) };
         kn.bundled_base = p;
-        kn.load_base();
+        if kn.base_source != BaseSource::Own {
+            kn.load_base();
+        }
     })
 }
 
@@ -1449,12 +1601,14 @@ pub unsafe extern "C" fn kanmli_base_info(kn: *mut Kanmli) -> *const c_char {
     let Some(kn) = (unsafe { handle(kn) }) else {
         return empty();
     };
-    let s = guard(String::from("{}"), || kn.base_info_json());
-    kn.set_out(s)
+    guard(empty(), || {
+        let s = kn.base_info_json();
+        kn.set_out(s)
+    })
 }
 
-fn result_json(kn: &Kanmli, r: std::io::Result<Profile>) -> String {
-    kn.profile_json(r.map(|p| (p, 0)).map_err(|e| e.to_string()))
+fn result_json(kn: &Kanmli, r: std::io::Result<(Profile, usize)>) -> String {
+    kn.profile_json(r.map_err(|e| e.to_string()))
 }
 
 /// Read a writing profile file without loading it: its counts, or `ok:false` with the reason.
@@ -1463,17 +1617,16 @@ fn result_json(kn: &Kanmli, r: std::io::Result<Profile>) -> String {
 /// `kn` is NULL or a live pointer from `kanmli_open`; `path` is a NUL-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn kanmli_check_profile(kn: *mut Kanmli, path: *const c_char) -> *const c_char {
-    let (Some(kn), Some(path)) = (unsafe { handle(kn) }, unsafe { cstr(path) }) else {
+    let (Some(kn), Some(path)) = (unsafe { handle(kn) }, unsafe { cpath(path) }) else {
         return empty();
     };
-    let path = PathBuf::from(path);
-    let s = guard(String::from("{}"), || {
-        let r = std::fs::read_to_string(&path)
+    guard(empty(), || {
+        let r = read_text_limited(&path, profile::MAX_PROFILE_BYTES)
             .map_err(|e| e.to_string())
             .and_then(|t| Profile::parse(&t));
-        kn.profile_json(r)
-    });
-    kn.set_out(s)
+        let s = kn.profile_json(r);
+        kn.set_out(s)
+    })
 }
 
 /// Save how this person writes (the base with the personal learning over it, only what differs
@@ -1490,16 +1643,16 @@ pub unsafe extern "C" fn kanmli_save_profile(
     listing_path: *const c_char,
     name: *const c_char,
 ) -> *const c_char {
-    let (Some(kn), Some(path)) = (unsafe { handle(kn) }, unsafe { cstr(path) }) else {
+    let (Some(kn), Some(path)) = (unsafe { handle(kn) }, unsafe { cpath(path) }) else {
         return empty();
     };
-    let (path, listing) = (PathBuf::from(path), unsafe { cstr(listing_path) }.map(PathBuf::from));
-    let name = unsafe { cstr(name) }.unwrap_or("").to_string();
-    let s = guard(String::from("{}"), || {
-        let r = kn.save_profile(&path, listing.as_deref(), &name);
-        result_json(kn, r)
-    });
-    kn.set_out(s)
+    guard(empty(), || {
+        let listing = unsafe { cpath(listing_path) };
+        let name = unsafe { cstr(name) }.unwrap_or("");
+        let r = kn.save_profile(&path, listing.as_deref(), name).map(|p| (p, 0));
+        let s = result_json(kn, r);
+        kn.set_out(s)
+    })
 }
 
 /// Fold the personal learning into the base on this Mac, after a backup of the user folder. The
@@ -1512,11 +1665,11 @@ pub unsafe extern "C" fn kanmli_use_as_base(kn: *mut Kanmli) -> *const c_char {
     let Some(kn) = (unsafe { handle(kn) }) else {
         return empty();
     };
-    let s = guard(String::from("{}"), || {
-        let r = kn.use_as_base();
-        result_json(kn, r)
-    });
-    kn.set_out(s)
+    guard(empty(), || {
+        let r = kn.use_as_base().map(|p| (p, 0));
+        let s = result_json(kn, r);
+        kn.set_out(s)
+    })
 }
 
 /// Load a writing profile, after a backup: as the base (`as_base`, replacing the current base) or
@@ -1526,15 +1679,14 @@ pub unsafe extern "C" fn kanmli_use_as_base(kn: *mut Kanmli) -> *const c_char {
 /// `kn` is NULL or a live pointer from `kanmli_open`; `path` is a NUL-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn kanmli_load_profile(kn: *mut Kanmli, path: *const c_char, as_base: bool) -> *const c_char {
-    let (Some(kn), Some(path)) = (unsafe { handle(kn) }, unsafe { cstr(path) }) else {
+    let (Some(kn), Some(path)) = (unsafe { handle(kn) }, unsafe { cpath(path) }) else {
         return empty();
     };
-    let path = PathBuf::from(path);
-    let s = guard(String::from("{}"), || {
+    guard(empty(), || {
         let r = kn.load_profile(&path, as_base);
-        result_json(kn, r)
-    });
-    kn.set_out(s)
+        let s = result_json(kn, r);
+        kn.set_out(s)
+    })
 }
 
 /// Remove the base, after a backup. Returns true on success.
@@ -1559,8 +1711,10 @@ pub unsafe extern "C" fn kanmli_score(kn: *mut Kanmli, days: u32) -> *const c_ch
     let Some(kn) = (unsafe { handle(kn) }) else {
         return empty();
     };
-    let s = guard(String::from("{}"), || kn.score_json(days));
-    kn.set_out(s)
+    guard(empty(), || {
+        let s = kn.score_json(days);
+        kn.set_out(s)
+    })
 }
 
 /// Arabic punctuation for `,` `;` `?` (other characters unchanged).

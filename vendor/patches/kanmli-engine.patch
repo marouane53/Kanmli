@@ -1,4 +1,107 @@
-diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/align.rs b/crates/t3a-engine/src/align.rs
+--- a/crates/t3a-data/src/lib.rs
++++ b/crates/t3a-data/src/lib.rs
+@@ -146,12 +146,10 @@
+         }
+         let h = self.headers[diac_idx];
+         let start = h.first as usize;
+-        let end = start + h.n as usize;
+-        if end <= self.variants.len() {
+-            &self.variants[start..end]
+-        } else {
+-            &[]
+-        }
++        let Some(end) = start.checked_add(h.n as usize) else {
++            return &[];
++        };
++        self.variants.get(start..end).unwrap_or(&[])
+     }
+ }
+ 
+@@ -421,14 +419,19 @@
+         let prev_count = u32_at(raw, 0) as usize;
+         let pair_count = u32_at(raw, 4) as usize;
+ 
+-        let offsets_bytes_len = (prev_count + 1) * 4;
+-        if 8 + offsets_bytes_len > raw.len() {
++        let offsets_bytes_len = prev_count
++            .checked_add(1)
++            .and_then(|n| n.checked_mul(4))
++            .ok_or(DataError::CorruptSection(kind::BIGR))?;
++        let pairs_start = 8usize
++            .checked_add(offsets_bytes_len)
++            .ok_or(DataError::CorruptSection(kind::BIGR))?;
++        if pairs_start > raw.len() {
+             return Err(DataError::CorruptSection(kind::BIGR));
+         }
+-        let offsets: &[u32] = bytemuck::try_cast_slice(&raw[8..8 + offsets_bytes_len])
++        let offsets: &[u32] = bytemuck::try_cast_slice(&raw[8..pairs_start])
+             .map_err(|_| DataError::CorruptSection(kind::BIGR))?;
+ 
+-        let pairs_start = 8 + offsets_bytes_len;
+         let pairs: &[BigramPair] = bytemuck::try_cast_slice(&raw[pairs_start..])
+             .map_err(|_| DataError::CorruptSection(kind::BIGR))?;
+         if pairs.len() != pair_count {
+@@ -447,16 +450,22 @@
+             return Err(DataError::CorruptSection(kind::DIAC));
+         }
+         let count = u32_at(raw, 0) as usize;
+-        let headers_bytes_len = count * std::mem::size_of::<DiacHeader>();
+-        if 8 + headers_bytes_len + 8 > raw.len() {
++        let headers_bytes_len = count
++            .checked_mul(std::mem::size_of::<DiacHeader>())
++            .ok_or(DataError::CorruptSection(kind::DIAC))?;
++        let variants_header_off = 8usize
++            .checked_add(headers_bytes_len)
++            .ok_or(DataError::CorruptSection(kind::DIAC))?;
++        let variants_start = variants_header_off
++            .checked_add(8)
++            .ok_or(DataError::CorruptSection(kind::DIAC))?;
++        if variants_start > raw.len() {
+             return Err(DataError::CorruptSection(kind::DIAC));
+         }
+-        let headers: &[DiacHeader] = bytemuck::try_cast_slice(&raw[8..8 + headers_bytes_len])
++        let headers: &[DiacHeader] = bytemuck::try_cast_slice(&raw[8..variants_header_off])
+             .map_err(|_| DataError::CorruptSection(kind::DIAC))?;
+ 
+-        let variants_header_off = 8 + headers_bytes_len;
+         let total_variants = u32_at(raw, variants_header_off) as usize;
+-        let variants_start = variants_header_off + 8;
+         let variants: &[DiacVariant] = bytemuck::try_cast_slice(&raw[variants_start..])
+             .map_err(|_| DataError::CorruptSection(kind::DIAC))?;
+         if variants.len() != total_variants {
+@@ -477,7 +486,14 @@
+ impl DataFile {
+     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, std::io::Error> {
+         let file = std::fs::File::open(path)?;
+-        // SAFETY: File is opened read-only and mapped read-only for zero-copy inspection.
++        if !file.metadata()?.is_file() {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::InvalidInput,
++                "model path is not a regular file",
++            ));
++        }
++        // SAFETY: File is a regular file opened read-only. Callers must ensure the model file is
++        // not modified or truncated concurrently while this `DataFile` remains alive.
+         let mmap = unsafe { memmap2::Mmap::map(&file)? };
+         Ok(Self { mmap })
+     }
+@@ -656,10 +672,12 @@
+     /// Add a string and return its byte offset in the STRS buffer.
+     pub fn add(&mut self, s: &str) -> u32 {
+         let offset = self.bytes.len() as u32;
+-        let s_bytes = s.as_bytes();
+-        let len = s_bytes.len().min(255) as u8;
+-        self.bytes.push(len);
+-        self.bytes.extend_from_slice(&s_bytes[..len as usize]);
++        let mut len = s.len().min(255);
++        while len > 0 && !s.is_char_boundary(len) {
++            len -= 1;
++        }
++        self.bytes.push(len as u8);
++        self.bytes.extend_from_slice(&s.as_bytes()[..len]);
+         offset
+     }
+ 
 --- a/crates/t3a-engine/src/align.rs
 +++ b/crates/t3a-engine/src/align.rs
 @@ -0,0 +1,248 @@
@@ -250,7 +353,21 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/align.rs b/crates/t3a-e
 +        assert!(pe >= 0.9 * 0.7 - 1e-4, "{pe}");
 +    }
 +}
-diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/journal.rs b/crates/t3a-engine/src/journal.rs
+--- a/crates/t3a-engine/src/charlm.rs
++++ b/crates/t3a-engine/src/charlm.rs
+@@ -44,9 +44,10 @@
+ }
+ 
+ impl<'a> CharLm<'a> {
+-    /// Wrap a table; `None` when it is empty or its capacity is not a power of two.
++    /// Wrap a table; `None` when it is empty, not a power of two, or has no empty probe slot.
+     pub fn new(table: &'a [ChlmEntry]) -> Option<Self> {
+-        (table.len() > 1 && table.len().is_power_of_two()).then_some(Self { table })
++        (table.len() > 1 && table.len().is_power_of_two() && table.iter().any(|e| e.fp == 0))
++            .then_some(Self { table })
+     }
+ 
+     fn find(&self, codes: &[u8]) -> Option<f32> {
 --- a/crates/t3a-engine/src/journal.rs
 +++ b/crates/t3a-engine/src/journal.rs
 @@ -3,7 +3,8 @@
@@ -263,7 +380,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/journal.rs b/crates/t3a
  //!   ts         : u32 (Unix timestamp seconds)
  //!   latin_len  : u8  (≤ 32)
  //!   arabic_len : u8  (≤ 84)
-@@ -21,6 +22,17 @@
+@@ -21,7 +22,18 @@
  pub const KIND_DELETE_WORD: u8 = 4;
  pub const KIND_DIALECT: u8 = 5;
  pub const KIND_WIPE: u8 = 6;
@@ -273,15 +390,15 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/journal.rs b/crates/t3a
 +pub const KIND_CONFIRM: u8 = 8;
 +/// Kanmli: forget one learned choice (`latin` → `arabic`) and the negative evidence of that key.
 +pub const KIND_FORGET: u8 = 9;
-+
+ 
 +/// The kinds that carry learning (export, import).
 +pub fn is_learning_kind(kind: u8) -> bool {
 +    matches!(kind, KIND_CHOOSE | KIND_NEGATIVE | KIND_WEAK | KIND_CONFIRM | KIND_FORGET)
 +}
- 
++
  #[repr(C)]
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/learning_file.rs b/crates/t3a-engine/src/learning_file.rs
+ pub struct JournalRecord {
 --- a/crates/t3a-engine/src/learning_file.rs
 +++ b/crates/t3a-engine/src/learning_file.rs
 @@ -11,7 +11,9 @@
@@ -304,16 +421,67 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/learning_file.rs b/crat
              _ => {}
          }
      }
-@@ -92,7 +94,7 @@
+@@ -69,7 +71,24 @@
+         .ok_or_else(|| "the file is truncated".to_string())
+ }
+ 
+-/// Parse and validate a `.t3learn` file. Only CHOOSE / NEGATIVE records with a valid CRC are kept.
++fn is_safe_str(s: &str, allow_raw_sentinel: bool) -> bool {
++    if allow_raw_sentinel && s == crate::user::RAW_LATIN {
++        return true;
++    }
++    !s.chars().any(|c| {
++        c.is_control()
++            || matches!(
++                c,
++                '\u{061C}'
++                    | '\u{200B}'..='\u{200F}'
++                    | '\u{2028}'..='\u{202E}'
++                    | '\u{2060}'..='\u{2069}'
++                    | '\u{FEFF}'
++            )
++    })
++}
++
++/// Parse and validate a `.t3learn` file. Only valid learning records with a valid CRC are kept.
+ pub fn decode(bytes: &[u8]) -> Result<LearningFile, String> {
+     if bytes.len() < 20 || &bytes[..8] != MAGIC {
+         return Err("not a Type3arabi learning file".into());
+@@ -82,19 +101,28 @@
+     if count > MAX_RECORDS {
+         return Err("the file is too large".into());
+     }
+-    let start = 16;
+-    let end = start + count * RECORD_SIZE;
++    let start = 16usize;
++    let body_len = count
++        .checked_mul(RECORD_SIZE)
++        .ok_or_else(|| "the file is too large".to_string())?;
++    let end = start
++        .checked_add(body_len)
++        .ok_or_else(|| "the file is too large".to_string())?;
+     let body = bytes
+         .get(start..end)
+         .ok_or_else(|| "the file is truncated".to_string())?;
+-    let mut records = Vec::with_capacity(count);
++    let mut records = Vec::with_capacity(count.min(4096));
+     for chunk in body.chunks_exact(RECORD_SIZE) {
          let mut buf = [0u8; RECORD_SIZE];
          buf.copy_from_slice(chunk);
          if let Some(rec) = JournalRecord::from_bytes(&buf) {
 -            if matches!(rec.kind, KIND_CHOOSE | KIND_NEGATIVE)
+-                && rec.latin_str().is_some()
+-                && rec.arabic_str().is_some()
 +            if crate::journal::is_learning_kind(rec.kind)
-                 && rec.latin_str().is_some()
-                 && rec.arabic_str().is_some()
++                && rec
++                    .latin_str()
++                    .is_some_and(|l| !l.is_empty() && is_safe_str(l, false))
++                && rec
++                    .arabic_str()
++                    .is_some_and(|a| !a.is_empty() && is_safe_str(a, true))
              {
-diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/lib.rs b/crates/t3a-engine/src/lib.rs
+                 records.push(rec);
+             }
 --- a/crates/t3a-engine/src/lib.rs
 +++ b/crates/t3a-engine/src/lib.rs
 @@ -14,6 +14,7 @@
@@ -324,7 +492,6 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/lib.rs b/crates/t3a-eng
  pub mod alphabet;
  pub mod arabic;
  pub mod charlm;
-diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/oov.rs b/crates/t3a-engine/src/oov.rs
 --- a/crates/t3a-engine/src/oov.rs
 +++ b/crates/t3a-engine/src/oov.rs
 @@ -74,7 +74,7 @@
@@ -346,6 +513,15 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/oov.rs b/crates/t3a-eng
          let single = &chunk[..half];
          if half == 1 || seed.has_chunk(single) {
              for r in seed.effective(single, pos, pi) {
+@@ -134,7 +135,7 @@
+     if n == 0 {
+         return Vec::new();
+     }
+-    let beam = params.beam_oov * 2;
++    let beam = params.beam_oov.saturating_mul(2);
+     let max_chunk = seed.max_chunk_len().max(2).max(sc.max_letter_len());
+     let mut cache: HashMap<(usize, usize), Vec<EffRule>> = HashMap::new();
+     let mut cols: Vec<Vec<Hyp>> = vec![Vec::new(); n + 1];
 @@ -151,6 +152,7 @@
          sc.rules(chunk, params.p_gem).unwrap_or_else(|| {
              let mut r = rules_for(seed, params, pi, chunk, pos);
@@ -354,7 +530,6 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/oov.rs b/crates/t3a-eng
              r
          })
      };
-diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/params.rs b/crates/t3a-engine/src/params.rs
 --- a/crates/t3a-engine/src/params.rs
 +++ b/crates/t3a-engine/src/params.rs
 @@ -43,6 +43,12 @@
@@ -379,24 +554,246 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/params.rs b/crates/t3a-
          }
      }
  }
-@@ -212,6 +220,16 @@
+@@ -95,133 +103,187 @@
+                 let v = v.trim();
+                 match k {
+                     "beam" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.beam = val;
++                        if let Ok(val) = v.parse::<usize>() {
++                            self.beam = val.clamp(1, 1024);
+                         }
+                     }
+                     "beam_oov" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.beam_oov = val;
++                        if let Ok(val) = v.parse::<usize>() {
++                            self.beam_oov = val.clamp(1, 1024);
+                         }
+                     }
+                     "prune_delta" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.prune_delta = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.prune_delta = val.max(0.0);
++                            }
+                         }
+                     }
+                     "k_exact" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.k_exact = val;
++                        if let Ok(val) = v.parse::<usize>() {
++                            self.k_exact = val.min(256);
+                         }
+                     }
+                     "k_completion" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.k_completion = val;
++                        if let Ok(val) = v.parse::<usize>() {
++                            self.k_completion = val.min(256);
+                         }
+                     }
+                     "k_oov" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.k_oov = val;
++                        if let Ok(val) = v.parse::<usize>() {
++                            self.k_oov = val.min(256);
+                         }
+                     }
+                     "gamma_completion" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.gamma_completion = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.gamma_completion = val;
++                            }
+                         }
+                     }
+                     "p_gem" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.p_gem = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() && val > 0.0 {
++                                self.p_gem = val.min(1.0);
++                            }
+                         }
+                     }
+                     "p_waw_alif" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.p_waw_alif = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() && val > 0.0 {
++                                self.p_waw_alif = val.min(1.0);
++                            }
+                         }
+                     }
+                     "oov_penalty" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.oov_penalty = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.oov_penalty = val;
++                            }
+                         }
+                     }
+                     "custom_bonus" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.custom_bonus = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.custom_bonus = val;
++                            }
+                         }
+                     }
+                     "custom_lm" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.custom_lm = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.custom_lm = val;
++                            }
+                         }
+                     }
+                     "unseen_dialect_lp" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.unseen_dialect_lp = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.unseen_dialect_lp = val;
++                            }
+                         }
+                     }
+                     "dialect_eta" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.dialect_eta = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() && val >= 0.0 {
++                                self.dialect_eta = val;
++                            }
+                         }
+                     }
+                     "dialect_floor" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.dialect_floor = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() && val >= 0.0 {
++                                self.dialect_floor = val.min(1.0);
++                            }
+                         }
+                     }
+                     "user_half_life_days" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.user_half_life_days = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() && val >= 0.0 {
++                                self.user_half_life_days = val;
++                            }
+                         }
+                     }
+                     "lambda_tm" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.lambda_tm = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.lambda_tm = val;
++                            }
+                         }
+                     }
+                     "lambda_lm" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.lambda_lm = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.lambda_lm = val;
++                            }
+                         }
+                     }
+                     "lambda_ctx" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.lambda_ctx = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.lambda_ctx = val;
++                            }
+                         }
+                     }
+                     "lambda_usr" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.lambda_usr = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.lambda_usr = val;
++                            }
+                         }
+                     }
+                     "lambda_chr" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.lambda_chr = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.lambda_chr = val;
++                            }
+                         }
+                     }
+                     "max_candidates" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.max_candidates = val;
++                        if let Ok(val) = v.parse::<usize>() {
++                            self.max_candidates = val.clamp(1, 256);
+                         }
+                     }
+                     "p_initial_emphatic" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.p_initial_emphatic = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() && val >= 0.0 {
++                                self.p_initial_emphatic = val.min(1.0);
++                            }
+                         }
+                     }
                      "p_digraph_split" => {
-                         if let Ok(val) = v.parse() {
-                             self.p_digraph_split = val;
-+                        }
-+                    }
+-                        if let Ok(val) = v.parse() {
+-                            self.p_digraph_split = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() && val >= 0.0 {
++                                self.p_digraph_split = val.min(1.0);
++                            }
+                         }
+                     }
 +                    "distinct_bonus" => {
-+                        if let Ok(val) = v.parse() {
-+                            self.distinct_bonus = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() && val >= 0.0 {
++                                self.distinct_bonus = val;
++                            }
 +                        }
 +                    }
 +                    "distinct_cap" => {
-+                        if let Ok(val) = v.parse() {
-+                            self.distinct_cap = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() && val >= 0.0 {
++                                self.distinct_cap = val;
++                            }
++                        }
++                    }
+                     "seed_floor" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.seed_floor = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() && val >= 0.0 {
++                                self.seed_floor = val.min(1.0);
++                            }
                          }
                      }
-                     "seed_floor" => {
-diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/search.rs b/crates/t3a-engine/src/search.rs
+                     "oov_lead_margin" => {
+-                        if let Ok(val) = v.parse() {
+-                            self.oov_lead_margin = val;
++                        if let Ok(val) = v.parse::<f32>() {
++                            if val.is_finite() {
++                                self.oov_lead_margin = val;
++                            }
+                         }
+                     }
+                     _ => {}
 --- a/crates/t3a-engine/src/search.rs
 +++ b/crates/t3a-engine/src/search.rs
 @@ -94,6 +94,24 @@
@@ -409,7 +806,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/search.rs b/crates/t3a-
 +    if params.distinct_bonus <= 0.0 {
 +        return 0.0;
 +    }
-+    let d = (0..6).max_by(|&a, &b| pi[a].total_cmp(&pi[b])).unwrap_or(0);
++    let d = crate::dialect::argmax(pi) as usize;
 +    if pi[d] < 0.5 || q[d] == 255 {
 +        return 0.0;
 +    }
@@ -424,23 +821,30 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/search.rs b/crates/t3a-
  /// Compute dialect mixture log-probability: ln Σ_d π_d · exp(lp[d]) (docs/03 §7.2).
  pub fn dialect_mixture_lm(q: [u8; 6], pi: &Posterior, unseen_lp: f32) -> f32 {
      let mut sum = 0.0f32;
-@@ -162,6 +180,37 @@
+@@ -148,20 +166,58 @@
+     } else {
+         explicit
+     };
++    let pi_sum: f32 = pi.iter().copied().filter(|&w| w > 0.0).sum();
++    let pi_sum_lp = if pi_sum > 0.0 { pi_sum.ln() } else { 0.0 };
+     chosen
+         .into_iter()
+         .map(|r| EffRule {
+-            arabic: r.arabic[..r.arabic_len as usize].to_vec(),
++            arabic: r.arabic[..(r.arabic_len as usize).min(3)].to_vec(),
+             lp: if r.q == [255; 6] {
+-                dequantize_lp(r.q_any)
++                dequantize_lp(r.q_any) + pi_sum_lp
+             } else {
+                 dialect_mixture_lm(r.q, pi, dequantize_lp(r.q_any))
+             },
+             flags: r.flags,
+         })
          .collect()
- }
- 
-+/// Kanmli: rules of a chunk that has override rows. The compiled rows keep their own lists (the
-+/// trained table may list one reading several times; the lattice takes the best) but score only with
-+/// the π of the dialects the overrides do not cover; the override rows score with the π of the
-+/// dialects they cover. A profile led by an overridden dialect gets its override readings, the others
-+/// score as without overrides.
-+fn overridden_rules(
-+    chunks: &[t3a_data::Chunk],
-+    rules: &[t3a_data::Rule],
-+    seed: &SeedTables,
-+    chunk_syms: &[char],
-+    pos: u8,
-+    pi: &Posterior,
-+) -> Vec<EffRule> {
++}
++
++/// Kanmli: split `pi` into `(covered, others)` for override rows matching `(chunk_syms, pos)`.
++fn split_override_pi(seed: &SeedTables, chunk_syms: &[char], pos: u8, pi: &Posterior) -> (Posterior, Posterior) {
 +    let (mut covered, mut others) = ([0f32; 6], [0f32; 6]);
 +    for d in crate::dialect::ALL {
 +        if seed.override_covers(chunk_syms, pos, d) {
@@ -449,6 +853,22 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/search.rs b/crates/t3a-
 +            others[d as usize] = pi[d as usize];
 +        }
 +    }
++    (covered, others)
+ }
+ 
++/// Kanmli: rules of a chunk that has override rows. Compiled rows apply only with the π of
++/// dialects the overrides do not cover (keeping upstream's per-row max semantics because the
++/// compiled table can list a reading several times); override rows apply with the π of dialects
++/// they cover.
++fn overridden_rules(
++    chunks: &[t3a_data::Chunk],
++    rules: &[t3a_data::Rule],
++    seed: &SeedTables,
++    chunk_syms: &[char],
++    pos: u8,
++    pi: &Posterior,
++) -> Vec<EffRule> {
++    let (covered, others) = split_override_pi(seed, chunk_syms, pos, pi);
 +    let mut out = Vec::new();
 +    if others.iter().any(|&w| w > 0.0) {
 +        out.extend(chunk_rules(chunks, rules, seed, chunk_syms, pos, &others));
@@ -462,7 +882,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/search.rs b/crates/t3a-
  /// Generic gemination (docs/03 §4.3): a doubled consonant (`ll`, `bb`, `77`) may be one Arabic
  /// letter (written once, optionally with shadda), with probability `p_gem`.
  fn gemination_rules(
-@@ -222,25 +271,33 @@
+@@ -222,25 +278,34 @@
                  return r;
              }
              // A lone apostrophe uses the seed's hamza readings (`SeedTables::load_binary_rules`).
@@ -484,7 +904,8 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/search.rs b/crates/t3a-
 -                self.pi,
 -                self.params,
 -            ));
-+            // Kanmli: override rows list the plain doubled reading themselves.
++            // Kanmli: override rows list the plain doubled reading themselves (keeps v0.4.1
++            // Standard-mode behavior on Darija doubled sun-letter words).
 +            if !self.seed.has_override(c, pos) {
 +                r.extend(gemination_rules(
 +                    self.chunks,
@@ -505,33 +926,106 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/search.rs b/crates/t3a-
              r
          };
          let plain = get(chunk_syms);
-@@ -631,7 +688,8 @@
+@@ -307,7 +372,7 @@
+ /// and dialect web text (and dialect parallel data) drops it, so neither the transliteration score
+ /// nor dialect frequencies should decide it (docs/03 §8, Owner feedback 2026-09-23). The lead
+ /// spelling takes the group's best score; the other spellings stay directly after it.
+-fn order_hamza_variants(cands: &mut [Candidate], orth: &[(f32, f32)]) {
++fn order_hamza_variants(cands: &mut [Candidate], orth: &[(f32, f32)], usr_scores: &[f32]) {
+     let keys: Vec<String> = cands.iter().map(|c| hamza_key(&c.base)).collect();
+     let mut done = vec![false; cands.len()];
+     for i in 0..cands.len() {
+@@ -319,6 +384,11 @@
+             done[j] = true;
+         }
+         if group.len() < 2 {
++            continue;
++        }
++        // Respect explicit user preference/rejection differences between hamza variants.
++        let first_usr = usr_scores[group[0]];
++        if group.iter().any(|&j| (usr_scores[j] - first_usr).abs() > 1e-6) {
+             continue;
+         }
+         let orth_score = |j: usize| orth[j].1 + 1e-3 * orth[j].0;
+@@ -440,7 +510,7 @@
+     let known = |c: &[char]| ctx.known(c);
+ 
+     let n = syms.len();
+-    if n == 0 {
++    if n == 0 || nodes.is_empty() {
+         return SearchResult {
+             candidates: Vec::new(),
+             hyps: Vec::new(),
+@@ -623,17 +693,21 @@
+ 
+     let mut scored_exact: Vec<Candidate> = Vec::new();
+     let mut hyps: Vec<Hyp> = Vec::new();
+-    // Per exact candidate: (transliteration score g, MSA log-prob) for hamza-variant ordering.
++    // Per exact candidate: (transliteration score g, dialect/MSA log-prob) for hamza-variant ordering.
+     let mut orth: Vec<(f32, f32)> = Vec::new();
++    let mut usr_scores: Vec<f32> = Vec::new();
+ 
+     for (&word_idx, &(g, back_idx)) in &best_exact {
+-        let w_rec = &words[word_idx as usize];
++        let Some(w_rec) = words.get(word_idx as usize) else {
++            continue;
++        };
          let surface = data.string(w_rec.surface).unwrap_or("").to_string();
          let base = crate::arabic::strip_marks(&surface);
  
--        let lm = dialect_mixture_lm(w_rec.q, pi, params.unseen_dialect_lp);
-+        let lm = dialect_mixture_lm(w_rec.q, pi, params.unseen_dialect_lp)
-+            + distinct_prior(w_rec.q, pi, params);
+         let lm = dialect_mixture_lm(w_rec.q, pi, params.unseen_dialect_lp);
++        let dp = distinct_prior(w_rec.q, pi, params);
  
-         // Bigram bonus
+-        // Bigram bonus
++        // Bigram bonus (computed against raw mixture LM so distinct_prior does not cancel PMI).
          let mut ctx_score = 0.0f32;
-@@ -688,7 +746,14 @@
+         if let (Some(bv), Some(pw_idx)) = (bigr_view, prev_word_idx) {
+             let succs = bv.successors_of(pw_idx as usize);
+@@ -647,7 +721,7 @@
+         let usr_score = user.usr(key, &base);
+         // `g` already carries λ_tm (applied per rule in the lattice).
+         let total_score = g
+-            + params.lambda_lm * lm
++            + params.lambda_lm * (lm + dp)
+             + params.lambda_ctx * ctx_score
+             + params.lambda_usr * usr_score;
+ 
+@@ -688,7 +762,15 @@
          } else {
              dequantize_lp(w_rec.q[0])
          };
 -        orth.push((g, msa_lp));
 +        // Kanmli: in a profile led by a dialect (Darija), the hamza spelling most frequent in that
 +        // dialect leads (اش, اجي), as people write it; MSA-led profiles keep upstream's MSA rule.
-+        let orth_lp = if pi[0] < 0.5 && params.distinct_bonus > 0.0 {
++        let orth_lp = if pi[0] < 0.5 {
 +            dialect_mixture_lm(w_rec.q, pi, params.unseen_dialect_lp)
 +        } else {
 +            msa_lp
 +        };
 +        orth.push((g, orth_lp));
++        usr_scores.push(usr_score);
          scored_exact.push(Candidate {
              word: Some(word_idx),
              text,
-@@ -732,7 +797,8 @@
+@@ -699,7 +781,7 @@
+         });
+     }
+ 
+-    order_hamza_variants(&mut scored_exact, &orth);
++    order_hamza_variants(&mut scored_exact, &orth, &usr_scores);
+     scored_exact.sort_by(|a, b| {
+         b.score
+             .total_cmp(&a.score)
+@@ -726,13 +808,16 @@
+                     let node_ref = &nodes[curr_node as usize];
+                     if extra_depth > 0 && node_ref.word > 0 && (node_ref.flags & 2) == 0 {
+                         let w_idx = node_ref.word - 1;
+-                        let w_rec = &words[w_idx as usize];
++                        let Some(w_rec) = words.get(w_idx as usize) else {
++                            continue;
++                        };
+                         let surf = data.string(w_rec.surface).unwrap_or("");
+                         let base = crate::arabic::strip_marks(surf);
  
                          // Don't duplicate exact words
                          if !scored_exact.iter().any(|c| c.base == base) {
@@ -541,7 +1035,24 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/search.rs b/crates/t3a-
                              let score = state.g + params.lambda_lm * lm
                                  - params.gamma_completion * (extra_depth as f32);
  
-diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/seed.rs b/crates/t3a-engine/src/seed.rs
+@@ -771,7 +856,7 @@
+         params,
+         pi,
+         syms,
+-        params.k_oov + 2,
++        params.k_oov.saturating_add(2),
+         chlm.as_ref(),
+         oov::Typing {
+             initial_emph: query.initial_emph,
+@@ -875,7 +960,7 @@
+             cand("وكتب", -14.0),
+         ];
+         let orth = vec![(-3.0, -11.4), (-5.0, -11.2), (-4.0, -10.0)];
+-        order_hamza_variants(&mut c, &orth);
++        order_hamza_variants(&mut c, &orth, &[0.0; 3]);
+         c.sort_by(|a, b| b.score.total_cmp(&a.score));
+         let order: Vec<&str> = c.iter().map(|x| x.base.as_str()).collect();
+         assert_eq!(order, ["أكتب", "اكتب", "وكتب"]);
 --- a/crates/t3a-engine/src/seed.rs
 +++ b/crates/t3a-engine/src/seed.rs
 @@ -60,6 +60,9 @@
@@ -644,7 +1155,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/seed.rs b/crates/t3a-en
          }
      }
  
-@@ -278,6 +272,60 @@
+@@ -278,8 +272,62 @@
              include_str!("../../../data/seed/region_priors.tsv"),
          )
          .expect("built-in seed tables must parse")
@@ -689,8 +1200,8 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/seed.rs b/crates/t3a-en
 +        self.rules.retain(|r| r.pos != 0);
 +        self.rules.extend(overrides.iter().map(|o| RuleRow { explicit_pos: true, ..o.clone() }));
 +        self.index();
-+    }
-+
+     }
+ 
 +    /// Kanmli: true when an override row covers `chunk` at one of the positions in `pos`; the
 +    /// lexicon search then reads this table instead of the compiled rules for that chunk.
 +    pub fn has_override(&self, chunk: &[char], pos: u8) -> bool {
@@ -702,10 +1213,11 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/seed.rs b/crates/t3a-en
 +        self.overrides.iter().any(|o| {
 +            o.latin == chunk && o.pos & pos != 0 && (o.dialects == 0 || o.dialects & d.bit() != 0)
 +        })
-     }
- 
++    }
++
      fn index(&mut self) {
-diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/shortcuts.rs b/crates/t3a-engine/src/shortcuts.rs
+         self.by_chunk.clear();
+         self.max_chunk = 0;
 --- a/crates/t3a-engine/src/shortcuts.rs
 +++ b/crates/t3a-engine/src/shortcuts.rs
 @@ -324,9 +324,22 @@
@@ -731,10 +1243,9 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/shortcuts.rs b/crates/t
      /// Compile presets and the user's own `latin=arabic` entries. The user's entries come first and
      /// replace a preset's reading of the same combination; invalid entries are skipped.
      pub fn build(presets: &[String], letters: &[String], words: &[String]) -> Self {
-diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-engine/src/store.rs
 --- a/crates/t3a-engine/src/store.rs
 +++ b/crates/t3a-engine/src/store.rs
-@@ -8,8 +8,11 @@
+@@ -8,13 +8,16 @@
  //! Compaction and appends are serialized by a lock *file* (`compact.lock`), which keeps this crate free
  //! of platform APIs (R12); a stale lock (crashed process) expires after `LOCK_STALE`.
  
@@ -748,7 +1259,45 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
  use std::fs::{File, OpenOptions};
  use std::io::{Read, Seek, SeekFrom, Write};
  use std::path::{Path, PathBuf};
-@@ -45,6 +48,13 @@
+ use std::sync::atomic::{AtomicU64, Ordering};
+-use std::sync::mpsc::{channel, Sender};
++use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+ use std::sync::{Arc, Mutex, RwLock};
+ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ 
+@@ -25,6 +28,8 @@
+ pub const COMPACT_AT_BYTES: u64 = 256 * 1024;
+ /// docs/03 §9.4: at most 50,000 keys survive a compaction (LRU by last use).
+ pub const MAX_KEYS: usize = 50_000;
++/// Cap `own` offsets when `sync()` is not called in long-lived sessions.
++const MAX_OWN_OFFSETS: usize = 4_096;
+ /// A lock file older than this belongs to a process that died while compacting.
+ const LOCK_STALE: Duration = Duration::from_secs(30);
+ /// How long a writer waits for a running compaction before appending anyway.
+@@ -32,12 +37,21 @@
+ /// Repeats per learned choice when a compacted model is exported (`MemoryUser::to_records`).
+ const EXPORT_MAX_REPEAT: u32 = 16;
+ 
++static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
++
++enum WriterCmd {
++    Record(JournalRecord),
++    Wipe,
++    Flush(SyncSender<bool>),
++}
++
+ /// Persistent user store managing learning, journal append, and cross-process tailing.
+ pub struct UserStore {
+     dir: PathBuf,
+     read_only: bool,
+     model: Arc<RwLock<MemoryUser>>,
+-    tx: Option<Sender<JournalRecord>>,
++    tx: Mutex<Option<Sender<WriterCmd>>>,
++    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
+     /// Journal bytes already applied to `model`.
+     last_journal_offset: Arc<AtomicU64>,
+     /// Offsets of records this process appended (already applied in memory when committed), skipped
+@@ -45,6 +59,13 @@
      own: Arc<Mutex<Vec<u64>>>,
      /// (length, mtime) of the snapshot last loaded: a change means another process compacted.
      snapshot_stamp: Mutex<Option<(u64, SystemTime)>>,
@@ -762,7 +1311,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
  }
  
  fn current_timestamp() -> u32 {
-@@ -60,19 +70,37 @@
+@@ -60,19 +81,37 @@
  }
  
  /// Apply whole records from `bytes` (a torn trailing record is ignored, bad CRCs skipped).
@@ -807,7 +1356,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
              if let (Some(l), Some(a)) = (rec.latin_str(), rec.arabic_str()) {
                  user.record(l, a, 0, false, None);
              }
-@@ -82,6 +110,16 @@
+@@ -82,6 +121,16 @@
                  user.record_negative(l, a);
              }
          }
@@ -824,7 +1373,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
          KIND_WIPE => *user = MemoryUser::new(),
          _ => {}
      }
-@@ -89,7 +127,12 @@
+@@ -89,8 +138,17 @@
  
  /// The model from the snapshot plus the journal records it does not contain yet, and the journal
  /// offset reached (docs/03 §9.4; the replay rule is explained at `user::SnapshotMark`).
@@ -835,9 +1384,23 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
 +
 +fn load_all_with(dir: &Path, legacy_weak: bool) -> (MemoryUser, u64) {
      let journal = std::fs::read(dir.join(JOURNAL)).unwrap_or_default();
++    load_from_journal(dir, &journal, legacy_weak)
++}
++
++fn load_from_journal(dir: &Path, journal: &[u8], legacy_weak: bool) -> (MemoryUser, u64) {
      let aligned = journal.len() / RECORD_SIZE * RECORD_SIZE;
      let (mut user, start) = match std::fs::read(dir.join(SNAPSHOT))
-@@ -110,7 +153,7 @@
+         .ok()
+@@ -98,7 +156,7 @@
+     {
+         Some((u, mark)) => {
+             let still_there = mark.consumed as usize <= aligned
+-                && SnapshotMark::prefix_of(&journal, mark.consumed) == mark.prefix_hash;
++                && SnapshotMark::prefix_of(journal, mark.consumed) == mark.prefix_hash;
+             (
+                 u,
+                 if still_there {
+@@ -110,32 +168,46 @@
          }
          None => (MemoryUser::new(), 0),
      };
@@ -846,25 +1409,107 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
      (user, aligned as u64)
  }
  
-@@ -172,12 +215,16 @@
+-/// The compaction lock (a file created exclusively; removed on drop).
+-struct LockFile(PathBuf);
++/// The compaction lock (a file created exclusively with an owner token; removed on drop only if owned).
++struct LockFile {
++    path: PathBuf,
++    token: String,
++}
+ 
+ impl LockFile {
+-    fn acquire(dir: &Path) -> Option<LockFile> {
++    fn acquire(dir: &Path) -> std::io::Result<Option<LockFile>> {
+         let path = dir.join(LOCK);
++        let token = format!(
++            "{}:{}\n",
++            std::process::id(),
++            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
++        );
+         for _ in 0..2 {
+             match OpenOptions::new().write(true).create_new(true).open(&path) {
+-                Ok(_) => return Some(LockFile(path)),
+-                Err(_) if lock_is_stale(&path) => {
++                Ok(mut f) => {
++                    let _ = f.write_all(token.as_bytes());
++                    return Ok(Some(LockFile { path, token }));
++                }
++                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && lock_is_stale(&path) => {
+                     let _ = std::fs::remove_file(&path);
+                 }
+-                Err(_) => return None,
++                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
++                Err(e) => return Err(e),
+             }
+         }
+-        None
++        Ok(None)
+     }
+ }
+ 
+ impl Drop for LockFile {
+     fn drop(&mut self) {
+-        let _ = std::fs::remove_file(&self.0);
++        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
++            let _ = std::fs::remove_file(&self.path);
++        }
+     }
+ }
+ 
+@@ -156,15 +228,28 @@
+     }
+ }
+ 
+-/// Write `bytes` to `name` atomically (temp file in the same folder, then rename over it).
++/// Write `bytes` to `name` atomically (unique exclusive temp file in the same folder, then rename).
+ fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+-    let tmp = dir.join(format!("{name}.tmp"));
+-    {
+-        let mut f = File::create(&tmp)?;
++    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
++    let tmp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
++    let write_res = (|| -> std::io::Result<()> {
++        let mut f = OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .open(&tmp)?;
+         f.write_all(bytes)?;
+         f.sync_all()?;
++        Ok(())
++    })();
++    if let Err(e) = write_res {
++        let _ = std::fs::remove_file(&tmp);
++        return Err(e);
+     }
+-    std::fs::rename(&tmp, dir.join(name))
++    if let Err(e) = std::fs::rename(&tmp, dir.join(name)) {
++        let _ = std::fs::remove_file(&tmp);
++        return Err(e);
++    }
++    Ok(())
+ }
+ 
+ /// Merge snapshot + journal into a new snapshot and truncate the journal (docs/03 §9.4). Returns
+@@ -172,12 +257,16 @@
  /// where the old journal ended; readers then replay correctly whether or not the journal has been
  /// truncated yet.
  pub fn compact(dir: &Path) -> std::io::Result<bool> {
+-    let Some(_lock) = LockFile::acquire(dir) else {
 +    compact_with(dir, false)
 +}
 +
 +fn compact_with(dir: &Path, legacy_weak: bool) -> std::io::Result<bool> {
-     let Some(_lock) = LockFile::acquire(dir) else {
++    let Some(_lock) = LockFile::acquire(dir)? else {
          return Ok(false);
      };
      let journal = std::fs::read(dir.join(JOURNAL)).unwrap_or_default();
      let aligned = journal.len() / RECORD_SIZE * RECORD_SIZE;
 -    let (mut user, _) = load_all(dir);
-+    let (mut user, _) = load_all_with(dir, legacy_weak);
++    let (mut user, _) = load_from_journal(dir, &journal, legacy_weak);
      user.evict(MAX_KEYS);
      let mark = SnapshotMark {
          consumed: aligned as u64,
-@@ -196,11 +243,17 @@
+@@ -196,63 +285,163 @@
      /// Open user store at `dir`. If `read_only` is true (e.g. AppContainer or private mode),
      /// no writes or writer thread are initiated.
      pub fn open(dir: &Path, read_only: bool) -> std::io::Result<Self> {
@@ -883,16 +1528,139 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
          let model = Arc::new(RwLock::new(user));
          let last_journal_offset = Arc::new(AtomicU64::new(last_offset));
          let own: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
-@@ -231,7 +284,7 @@
+ 
+         // Background writer thread if writable (R4: the store itself is opened lazily).
+-        let tx = if !read_only {
+-            let (sender, receiver) = channel::<JournalRecord>();
++        let (tx, writer) = if !read_only {
++            let (sender, receiver) = channel::<WriterCmd>();
+             let dir2 = dir.to_path_buf();
+             let own2 = Arc::clone(&own);
+-            std::thread::Builder::new()
++            match std::thread::Builder::new()
+                 .name("t3a-user-writer".into())
+                 .spawn(move || {
+                     let j_path = dir2.join(JOURNAL);
+-                    while let Ok(rec) = receiver.recv() {
+-                        wait_for_compaction(&dir2);
+-                        let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&j_path)
+-                        else {
+-                            continue;
+-                        };
+-                        if f.write_all(&rec.to_bytes()).is_err() {
+-                            continue;
+-                        }
+-                        let _ = f.flush();
+-                        // An append lands at the end of the file: our handle's position is its end.
+-                        if let Ok(end) = f.stream_position() {
+-                            if let Ok(mut o) = own2.lock() {
+-                                o.push(end.saturating_sub(RECORD_SIZE as u64));
++                    let s_path = dir2.join(SNAPSHOT);
++                    let mut pending_err = false;
++                    while let Ok(cmd) = receiver.recv() {
++                        match cmd {
++                            WriterCmd::Flush(ack) => {
++                                let ok = !pending_err;
++                                pending_err = false;
++                                let _ = ack.send(ok);
                              }
-                             if end > COMPACT_AT_BYTES {
-                                 drop(f);
+-                            if end > COMPACT_AT_BYTES {
+-                                drop(f);
 -                                let _ = compact(&dir2);
-+                                let _ = compact_with(&dir2, legacy_weak);
++                            WriterCmd::Wipe => {
++                                wait_for_compaction(&dir2);
++                                let _lock = LockFile::acquire(&dir2).ok().flatten();
++                                // Remove plaintext learned words from disk instead of keeping them behind KIND_WIPE.
++                                let s_rm = std::fs::remove_file(&s_path);
++                                let j_rm = std::fs::remove_file(&j_path);
++                                let gone = |r: std::io::Result<()>| {
++                                    r.is_ok()
++                                        || r.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
++                                };
++                                let removed_ok = gone(s_rm) && gone(j_rm);
++                                if removed_ok {
++                                    if let Ok(mut o) = own2.lock() {
++                                        o.clear();
++                                    }
++                                } else {
++                                    // Directory may be read-only while journal.t3j is still writable:
++                                    // persist a durable KIND_WIPE tombstone; otherwise report failure on flush().
++                                    let appended = JournalRecord::new(KIND_WIPE, current_timestamp(), "", "")
++                                        .is_some_and(|rec| {
++                                            OpenOptions::new()
++                                                .append(true)
++                                                .open(&j_path)
++                                                .and_then(|mut f| {
++                                                    f.write_all(&rec.to_bytes())?;
++                                                    f.flush()?;
++                                                    f.sync_all()
++                                                })
++                                                .is_ok()
++                                        });
++                                    if appended {
++                                        if let Ok(mut o) = own2.lock() {
++                                            o.clear();
++                                        }
++                                    } else {
++                                        pending_err = true;
++                                    }
++                                }
                              }
++                            WriterCmd::Record(rec) => {
++                                wait_for_compaction(&dir2);
++                                let Ok(mut f) =
++                                    OpenOptions::new().create(true).append(true).open(&j_path)
++                                else {
++                                    pending_err = true;
++                                    continue;
++                                };
++                                if f.write_all(&rec.to_bytes()).is_err() || f.flush().is_err() {
++                                    pending_err = true;
++                                    continue;
++                                }
++                                // An append lands at the end of the file: our handle's position is its end.
++                                if let Ok(end) = f.stream_position() {
++                                    if let Ok(mut o) = own2.lock() {
++                                        if o.len() >= MAX_OWN_OFFSETS {
++                                            o.clear();
++                                        }
++                                        o.push(end.saturating_sub(RECORD_SIZE as u64));
++                                    }
++                                    if end > COMPACT_AT_BYTES {
++                                        drop(f);
++                                        match compact_with(&dir2, legacy_weak) {
++                                            Ok(true) => {
++                                                if let Ok(mut o) = own2.lock() {
++                                                    o.clear();
++                                                }
++                                            }
++                                            Ok(false) => {}
++                                            Err(_) => pending_err = true,
++                                        }
++                                    }
++                                }
++                            }
                          }
                      }
-@@ -250,6 +303,9 @@
+-                })
+-                .ok();
+-            Some(sender)
++                }) {
++                Ok(handle) => (Some(sender), Some(handle)),
++                Err(_) => (None, None),
++            }
+         } else {
+-            None
++            (None, None)
+         };
+ 
+         Ok(Self {
+             dir: dir.to_path_buf(),
+             read_only,
+             model,
+-            tx,
++            tx: Mutex::new(tx),
++            writer: Mutex::new(writer),
              last_journal_offset,
              own,
              snapshot_stamp: Mutex::new(stamp),
@@ -902,7 +1670,36 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
          })
      }
  
-@@ -271,7 +327,7 @@
++    /// Wait up to `timeout` until every command sent before this call has been processed by the
++    /// writer thread. Returns true only when completed without durability errors (or read-only).
++    pub fn flush(&self, timeout: Duration) -> bool {
++        let sender = self.tx.lock().ok().and_then(|g| g.clone());
++        let Some(tx) = sender else {
++            return self.read_only;
++        };
++        let (ack_tx, ack_rx) = sync_channel(1);
++        if tx.send(WriterCmd::Flush(ack_tx)).is_err() {
++            return false;
++        }
++        ack_rx.recv_timeout(timeout).unwrap_or(false)
++    }
++
++    fn send_cmd(&self, cmd: WriterCmd) -> bool {
++        let sender = self.tx.lock().ok().and_then(|g| g.clone());
++        let Some(tx) = sender else {
++            return false;
++        };
++        tx.send(cmd).is_ok()
++    }
++
++    fn has_writer(&self) -> bool {
++        self.tx.lock().is_ok_and(|g| g.is_some())
++    }
++
+     pub fn is_read_only(&self) -> bool {
+         self.read_only
+     }
+@@ -271,7 +460,7 @@
          let snapshot_changed = self.snapshot_stamp.lock().is_ok_and(|s| *s != stamp);
  
          if snapshot_changed || current_len < prev_offset {
@@ -911,49 +1708,115 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
              if let Ok(mut m) = self.model.write() {
                  *m = user;
              }
-@@ -365,7 +421,7 @@
-             Err(e) => return Err(e),
-         };
-         let records = if self.dir.join(SNAPSHOT).exists() {
+@@ -330,13 +519,13 @@
+         }
+ 
+         // Send to persistent writer if not read-only
+-        if let Some(ref tx) = self.tx {
++        if self.has_writer() {
+             let ts = current_timestamp();
+             let rec = JournalRecord::new(KIND_CHOOSE, ts, key, word).or_else(|| {
+                 JournalRecord::new(KIND_CHOOSE, ts, key, &crate::arabic::strip_marks(word))
+             });
+             if let Some(rec) = rec {
+-                let _ = tx.send(rec);
++                self.send_cmd(WriterCmd::Record(rec));
+             }
+             if rank > 0 && navigated {
+                 if let Some(t) = top {
+@@ -347,7 +536,7 @@
+                             key,
+                             &crate::arabic::strip_marks(t),
+                         ) {
+-                            let _ = tx.send(rec);
++                            self.send_cmd(WriterCmd::Record(rec));
+                         }
+                     }
+                 }
+@@ -356,21 +545,13 @@
+     }
+ 
+     /// Export what was learned (everything since the last wipe), plus optional settings, as a
+-    /// `.t3learn` file (docs/03 §9.5). Before the first compaction this is the journal's own history;
+-    /// afterwards the compacted model is written out as records (`MemoryUser::to_records`).
++    /// `.t3learn` file (docs/03 §9.5). Always exported from the replayed model so forgotten entries
++    /// do not leak before the first compaction.
+     pub fn export(&self, settings: Option<&str>) -> std::io::Result<Vec<u8>> {
+-        let journal = match std::fs::read(self.dir.join(JOURNAL)) {
+-            Ok(b) => b,
+-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+-            Err(e) => return Err(e),
+-        };
+-        let records = if self.dir.join(SNAPSHOT).exists() {
 -            load_all(&self.dir)
-+            load_all_with(&self.dir, self.legacy_weak)
-                 .0
-                 .to_records(current_timestamp(), EXPORT_MAX_REPEAT)
-         } else {
-@@ -393,15 +449,14 @@
+-                .0
+-                .to_records(current_timestamp(), EXPORT_MAX_REPEAT)
+-        } else {
+-            crate::learning_file::effective_records(&journal)
+-        };
++        let _ = self.flush(Duration::from_millis(500));
++        let records = load_all_with(&self.dir, self.legacy_weak)
++            .0
++            .to_records(current_timestamp(), EXPORT_MAX_REPEAT);
+         Ok(crate::learning_file::encode(&records, settings))
+     }
+ 
+@@ -382,7 +563,7 @@
+         file: &crate::learning_file::LearningFile,
+         replace: bool,
+     ) -> std::io::Result<usize> {
+-        if self.tx.is_none() {
++        if !self.has_writer() {
+             return Err(std::io::Error::new(
+                 std::io::ErrorKind::PermissionDenied,
+                 "the learning store is read-only here",
+@@ -393,45 +574,187 @@
          }
          let mut n = 0;
          for rec in &file.records {
 -            let (Some(latin), Some(arabic)) = (rec.latin_str(), rec.arabic_str()) else {
-+            let (Some(_), Some(_)) = (rec.latin_str(), rec.arabic_str()) else {
++            let (Some(l), Some(a)) = (rec.latin_str(), rec.arabic_str()) else {
                  continue;
              };
 +            if !crate::journal::is_learning_kind(rec.kind) {
 +                continue;
 +            }
++            // Under `legacy_weak`, imported upstream KIND_CHOOSE records must be saved as
++            // KIND_CONFIRM so they are not silently downgraded to weak votes on next restart.
++            let stored = if self.legacy_weak && rec.kind == KIND_CHOOSE {
++                JournalRecord::new(KIND_CONFIRM, rec.ts, l, a).unwrap_or(*rec)
++            } else {
++                *rec
++            };
              if let Ok(mut user) = self.model.write() {
 -                match rec.kind {
 -                    KIND_CHOOSE => user.record(latin, arabic, 0, false, None),
 -                    KIND_NEGATIVE => user.record_negative(latin, arabic),
 -                    _ => continue,
 -                }
-+                apply(rec, &mut user);
++                apply(&stored, &mut user);
              }
-             if let Some(ref tx) = self.tx {
-                 let _ = tx.send(*rec);
-@@ -411,6 +466,95 @@
+-            if let Some(ref tx) = self.tx {
+-                let _ = tx.send(*rec);
+-            }
++            self.send_cmd(WriterCmd::Record(stored));
+             n += 1;
+         }
          Ok(n)
      }
  
-+    fn send(&self, kind: u8, key: &str, word: &str) {
-+        if let Some(ref tx) = self.tx {
-+            let ts = current_timestamp();
-+            let rec = JournalRecord::new(kind, ts, key, word).or_else(|| {
-+                JournalRecord::new(kind, ts, key, &crate::arabic::strip_marks(word))
-+            });
-+            if let Some(rec) = rec {
-+                let _ = tx.send(rec);
-+            }
+-    /// Wipe all user learning.
++    fn send(&self, kind: u8, key: &str, word: &str) -> u64 {
++        if !self.has_writer() {
++            return 0;
++        }
++        let ts = current_timestamp();
++        let rec = JournalRecord::new(kind, ts, key, word).or_else(|| {
++            JournalRecord::new(kind, ts, key, &crate::arabic::strip_marks(word))
++        });
++        match rec {
++            Some(rec) => u64::from(self.send_cmd(WriterCmd::Record(rec))),
++            None => 0,
 +        }
 +    }
 +
@@ -962,8 +1825,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
 +        if let Ok(mut user) = self.model.write() {
 +            user.record_weak(key, word);
 +        }
-+        self.send(KIND_WEAK, key, word);
-+        u64::from(self.tx.is_some())
++        self.send(KIND_WEAK, key, word)
 +    }
 +
 +    /// Kanmli: an explicit pick or a correction: `word` is the choice for `key`; `rejected` (the
@@ -979,17 +1841,11 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
 +                user.record_negative(key, r);
 +            }
 +        }
-+        self.send(KIND_CONFIRM, key, word);
-+        let mut n = 1;
++        let mut n = self.send(KIND_CONFIRM, key, word);
 +        if let Some(r) = rejected {
-+            self.send(KIND_NEGATIVE, key, &crate::arabic::strip_marks(r));
-+            n += 1;
++            n += self.send(KIND_NEGATIVE, key, &crate::arabic::strip_marks(r));
 +        }
-+        if self.tx.is_some() {
-+            n
-+        } else {
-+            0
-+        }
++        n
 +    }
 +
 +    /// Kanmli: negative evidence alone (`word` turned down for `key`), e.g. from a writing profile
@@ -1002,8 +1858,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
 +        if let Ok(mut user) = self.model.write() {
 +            user.record_negative(key, &base);
 +        }
-+        self.send(KIND_NEGATIVE, key, &base);
-+        u64::from(self.tx.is_some())
++        self.send(KIND_NEGATIVE, key, &base)
 +    }
 +
 +    /// Kanmli: forget one learned choice (and that key's negative evidence and weak votes).
@@ -1011,8 +1866,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
 +        if let Ok(mut user) = self.model.write() {
 +            user.forget(key, word);
 +        }
-+        self.send(KIND_FORGET, key, word);
-+        u64::from(self.tx.is_some())
++        self.send(KIND_FORGET, key, word)
 +    }
 +
 +    /// Kanmli: the `n` most recent choices (key, word), newest first.
@@ -1034,10 +1888,33 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
 +            .map_or_else(|_| Vec::new(), |m| m.choice_pairs())
 +    }
 +
-     /// Wipe all user learning.
++    /// Wipe all user learning (in memory and from disk).
      pub fn wipe(&self) {
          if let Ok(mut user) = self.model.write() {
-@@ -425,13 +569,57 @@
+             *user = MemoryUser::new();
+         }
+-        if let Some(ref tx) = self.tx {
+-            let ts = current_timestamp();
+-            if let Some(rec) = JournalRecord::new(KIND_WIPE, ts, "", "") {
+-                let _ = tx.send(rec);
++        self.last_journal_offset.store(0, Ordering::Release);
++        if let Ok(mut s) = self.snapshot_stamp.lock() {
++            *s = None;
++        }
++        self.send_cmd(WriterCmd::Wipe);
++    }
++}
++
++impl Drop for UserStore {
++    fn drop(&mut self) {
++        if let Ok(mut tx) = self.tx.lock() {
++            tx.take();
++        }
++        if let Ok(mut w) = self.writer.lock() {
++            if let Some(handle) = w.take() {
++                let _ = handle.join();
+             }
+         }
      }
  }
  
@@ -1097,13 +1974,10 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
      }
  }
  
-@@ -595,6 +783,46 @@
-                 assert_eq!(u.usr(k, "كلمة"), expected.usr(k, "كلمة"), "{k}");
-             }
-         }
-+        let _ = std::fs::remove_dir_all(&dir);
-+    }
-+
+@@ -598,6 +921,46 @@
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ 
 +    /// Kanmli: the base stays under the personal model through a wipe and a compaction of a year
 +    /// of old records, and is never written to the journal or the snapshot.
 +    #[test]
@@ -1141,10 +2015,12 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/store.rs b/crates/t3a-e
 +        let (personal, _) = MemoryUser::decode_snapshot(&snap).unwrap();
 +        assert!(!personal.has_choice("9dim"));
 +        drop(store);
-         let _ = std::fs::remove_dir_all(&dir);
-     }
- 
-diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-engine/src/user.rs
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
+     /// Two apps learning at the same time: each sees the other's commits exactly once, whatever the
+     /// interleaving of their appends (a store used to assume its own record sat at its read offset).
+     #[test]
 --- a/crates/t3a-engine/src/user.rs
 +++ b/crates/t3a-engine/src/user.rs
 @@ -41,8 +41,14 @@
@@ -1162,28 +2038,74 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
  impl MemoryUser {
      pub fn new() -> Self {
          Self::default()
-@@ -94,15 +100,189 @@
+@@ -62,11 +68,15 @@
+         if key.len() > 32 {
+             return;
+         }
+-        self.clock += 1;
++        let base = strip_marks(word);
++        if base.len() > 84 {
++            return;
++        }
++        self.clock = self.clock.saturating_add(1);
+         let list = self.choices.entry(key.to_string()).or_default();
+         match list.iter_mut().find(|c| c.word == word) {
+             Some(c) => {
+-                c.count += 1;
++                c.count = c.count.saturating_add(1);
+                 c.last = self.clock;
+             }
+             None => list.push(Choice {
+@@ -77,14 +87,17 @@
+         }
+         list.sort_by_key(|c| std::cmp::Reverse(c.last));
+         list.truncate(4);
+-        let base = strip_marks(word);
+-        *self.words.entry(base.clone()).or_default() += 1;
++        let w = self.words.entry(base.clone()).or_default();
++        *w = w.saturating_add(1);
+         // Choosing w explicitly clears any earlier negative evidence against it (docs/03 §9.3).
+-        self.neg.remove(&(key.to_string(), base.clone()));
++        if !self.neg.is_empty() {
++            self.neg.remove(&(key.to_string(), base.clone()));
++        }
+         if rank > 0 && navigated {
+             if let Some(t) = top.map(strip_marks) {
+-                if t != base {
+-                    *self.neg.entry((key.to_string(), t)).or_default() += 1;
++                if t != base && t.len() <= 84 {
++                    let n = self.neg.entry((key.to_string(), t)).or_default();
++                    *n = n.saturating_add(1);
+                 }
+             }
+         }
+@@ -94,15 +107,198 @@
  impl MemoryUser {
      /// Replay of a journal NEGATIVE record: `word` was rank 1 for `key` and the user navigated
      /// past it. Only the negative evidence is recorded — never a choice (docs/03 §9.3).
 +    /// Kanmli: negative evidence also cancels the weak votes `word` had under `key`.
      pub fn record_negative(&mut self, key: &str, word: &str) {
          let word = strip_marks(word);
-         if key.len() > 32 || word.is_empty() {
+-        if key.len() > 32 || word.is_empty() {
++        if key.len() > 32 || word.is_empty() || word.len() > 84 {
              return;
          }
-+        self.weak.remove(&(key.to_string(), word.clone()));
-         *self.neg.entry((key.to_string(), word)).or_default() += 1;
+-        *self.neg.entry((key.to_string(), word)).or_default() += 1;
++        if !self.weak.is_empty() {
++            self.weak.remove(&(key.to_string(), word.clone()));
++        }
++        let n = self.neg.entry((key.to_string(), word)).or_default();
++        *n = n.saturating_add(1);
      }
 +
 +    /// Kanmli: a weak vote (plain Space on the top candidate).
 +    pub fn record_weak(&mut self, key: &str, word: &str) {
 +        let base = strip_marks(word);
-+        if key.len() > 32 || base.is_empty() {
++        if key.len() > 32 || base.is_empty() || base.len() > 84 {
 +            return;
 +        }
 +        let w = self.weak.entry((key.to_string(), base)).or_default();
-+        *w = (*w + 1).min(1000);
++        *w = w.saturating_add(1).min(1000);
 +    }
 +
 +    /// Kanmli: forget the choice `word` for `key` (exact text or base form), its weak votes and
@@ -1270,6 +2192,9 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
 +
 +    /// Negative evidence against the base form `word` under `key`.
 +    pub fn negative_count(&self, key: &str, word: &str) -> u32 {
++        if self.neg.is_empty() {
++            return 0;
++        }
 +        self.neg
 +            .get(&(key.to_string(), word.to_string()))
 +            .copied()
@@ -1336,7 +2261,10 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
 +
 +    fn sticky(&self, key: &str) -> Option<String> {
 +        for (i, l) in self.layers.iter().enumerate() {
-+            if l.has_choice(key) {
++            if l.has_explicit(key) {
++                if !l.has_choice(key) {
++                    return None;
++                }
 +                let w = l.sticky(key)?;
 +                let b = strip_marks(&w);
 +                return self.layers[..i]
@@ -1352,19 +2280,54 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
  impl UserScorer for MemoryUser {
      fn usr(&self, key: &str, word: &str) -> f32 {
          // `word` is a base form; choices may carry marks (شكراً and شكرا both count for شكرا).
-@@ -112,6 +292,11 @@
+@@ -112,21 +308,37 @@
                  .map(|c| c.count)
                  .sum::<u32>()
          }) as f32;
-+        let weak = *self
-+            .weak
-+            .get(&(key.to_string(), word.to_string()))
-+            .unwrap_or(&0) as f32;
++        let weak = if self.weak.is_empty() {
++            0.0
++        } else {
++            *self
++                .weak
++                .get(&(key.to_string(), word.to_string()))
++                .unwrap_or(&0) as f32
++        };
 +        let c = c + WEAK_WEIGHT * weak;
          let cw = *self.words.get(word).unwrap_or(&0) as f32;
-         let n = *self
-             .neg
-@@ -146,6 +331,8 @@
+-        let n = *self
+-            .neg
+-            .get(&(key.to_string(), word.to_string()))
+-            .unwrap_or(&0) as f32;
++        let n = if self.neg.is_empty() {
++            0.0
++        } else {
++            *self
++                .neg
++                .get(&(key.to_string(), word.to_string()))
++                .unwrap_or(&0) as f32
++        };
+         (1.0 + c).ln() + 0.3 * (1.0 + cw).ln() - 0.7 * (1.0 + n).ln()
+     }
+ 
+     fn sticky(&self, key: &str) -> Option<String> {
+         let last = self.choices.get(key)?.first()?;
+-        let negated = self
+-            .neg
+-            .get(&(key.to_string(), strip_marks(&last.word)))
+-            .copied()
+-            .unwrap_or(0);
++        let negated = if self.neg.is_empty() {
++            0
++        } else {
++            self.neg
++                .get(&(key.to_string(), strip_marks(&last.word)))
++                .copied()
++                .unwrap_or(0)
++        };
+         (negated == 0).then(|| last.word.clone())
+     }
+ }
+@@ -146,6 +358,8 @@
  // the unmerged tail). Either way nothing is applied twice or lost, even if compaction is interrupted.
  
  pub const SNAPSHOT_MAGIC: u32 = 0x5433_5501;
@@ -1373,13 +2336,72 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
  
  /// FNV-1a 64 (snapshot checksum and journal prefix identity).
  pub fn fnv64(bytes: &[u8]) -> u64 {
-@@ -228,12 +415,15 @@
-             .retain(|_, l| l.iter().map(|c| c.last).max().unwrap_or(0) >= cutoff);
-         let keys: std::collections::HashSet<String> = self.choices.keys().cloned().collect();
-         self.neg.retain(|(k, _), _| keys.contains(k));
-+        if self.weak.len() > max_keys {
+@@ -214,26 +428,62 @@
+ impl MemoryUser {
+     /// Keep the `max_keys` most recently used keys (docs/03 §9.4 cap, LRU by last use).
+     pub fn evict(&mut self, max_keys: usize) {
+-        if self.choices.len() <= max_keys {
++        if max_keys == 0 {
++            self.choices.clear();
++            self.neg.clear();
++            self.weak.clear();
++            self.words.clear();
+             return;
+         }
+-        let mut lasts: Vec<u64> = self
+-            .choices
+-            .values()
+-            .map(|l| l.iter().map(|c| c.last).max().unwrap_or(0))
+-            .collect();
+-        lasts.sort_unstable_by(|a, b| b.cmp(a));
+-        let cutoff = lasts[max_keys - 1];
+-        self.choices
+-            .retain(|_, l| l.iter().map(|c| c.last).max().unwrap_or(0) >= cutoff);
+-        let keys: std::collections::HashSet<String> = self.choices.keys().cloned().collect();
+-        self.neg.retain(|(k, _), _| keys.contains(k));
++        if self.choices.len() > max_keys {
++            let mut ranked: Vec<(u64, String)> = self
++                .choices
++                .iter()
++                .map(|(k, l)| (l.iter().map(|c| c.last).max().unwrap_or(0), k.clone()))
++                .collect();
++            ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
++            let keys: std::collections::HashSet<String> =
++                ranked.into_iter().take(max_keys).map(|(_, k)| k).collect();
++            self.choices.retain(|k, _| keys.contains(k));
++            self.neg.retain(|(k, _), _| keys.contains(k));
 +            self.weak.retain(|(k, _), _| keys.contains(k));
++            self.words.clear();
++            for list in self.choices.values() {
++                for c in list {
++                    let w = self.words.entry(strip_marks(&c.word)).or_default();
++                    *w = w.saturating_add(c.count);
++                }
++            }
 +        }
++        fn evict_pairs(
++            map: &mut HashMap<(String, String), u32>,
++            choices: &HashMap<String, Vec<Choice>>,
++            max_keys: usize,
++        ) {
++            if map.len() <= max_keys {
++                return;
++            }
++            let mut ranked: Vec<(bool, u32, (String, String))> = map
++                .iter()
++                .map(|(kw, &c)| (choices.contains_key(&kw.0), c, kw.clone()))
++                .collect();
++            ranked.sort_unstable_by(|a, b| {
++                b.0.cmp(&a.0)
++                    .then_with(|| b.1.cmp(&a.1))
++                    .then_with(|| a.2.cmp(&b.2))
++            });
++            let keep: std::collections::HashSet<(String, String)> =
++                ranked.into_iter().take(max_keys).map(|(_, _, kw)| kw).collect();
++            map.retain(|kw, _| keep.contains(kw));
++        }
++        evict_pairs(&mut self.weak, &self.choices, max_keys);
++        evict_pairs(&mut self.neg, &self.choices, max_keys);
      }
  
      /// Serialize the model (docs/03 §9.4 snapshot).
@@ -1390,17 +2412,10 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
          out.extend_from_slice(&mark.consumed.to_le_bytes());
          out.extend_from_slice(&mark.prefix_hash.to_le_bytes());
          out.extend_from_slice(&self.clock.to_le_bytes());
-@@ -291,6 +481,21 @@
-         out.extend_from_slice(&n.to_le_bytes());
-         out.extend_from_slice(&body);
- 
-+        let mut weak: Vec<(&(String, String), &u32)> = self.weak.iter().collect();
-+        weak.sort();
-+        let mut body = Vec::new();
-+        let mut n = 0u32;
-+        for ((k, w), c) in weak {
-+            let mut entry = Vec::new();
-+            if put_str(&mut entry, k) && put_str(&mut entry, w) {
+@@ -283,6 +533,21 @@
+         for (w, c) in words {
+             let mut entry = Vec::new();
+             if put_str(&mut entry, w) {
 +                entry.extend_from_slice(&c.to_le_bytes());
 +                body.extend_from_slice(&entry);
 +                n += 1;
@@ -1409,10 +2424,17 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
 +        out.extend_from_slice(&n.to_le_bytes());
 +        out.extend_from_slice(&body);
 +
-         let sum = fnv64(&out);
-         out.extend_from_slice(&sum.to_le_bytes());
-         out
-@@ -308,7 +513,8 @@
++        let mut weak: Vec<(&(String, String), &u32)> = self.weak.iter().collect();
++        weak.sort();
++        let mut body = Vec::new();
++        let mut n = 0u32;
++        for ((k, w), c) in weak {
++            let mut entry = Vec::new();
++            if put_str(&mut entry, k) && put_str(&mut entry, w) {
+                 entry.extend_from_slice(&c.to_le_bytes());
+                 body.extend_from_slice(&entry);
+                 n += 1;
+@@ -308,7 +573,8 @@
              return None;
          }
          let mut r = Reader { b: data, at: 0 };
@@ -1422,7 +2444,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
              return None;
          }
          let mark = SnapshotMark {
-@@ -339,6 +545,13 @@
+@@ -339,6 +605,13 @@
              let w = r.str()?;
              u.words.insert(w, r.u32()?);
          }
@@ -1436,7 +2458,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
          (r.at == data.len()).then_some((u, mark))
      }
  
-@@ -346,7 +559,7 @@
+@@ -346,7 +619,7 @@
      /// in the order they were last used (so the most recent choice per key stays first), each
      /// repeated `count` times up to `max_repeat`, then the negative evidence.
      pub fn to_records(&self, ts: u32, max_repeat: u32) -> Vec<crate::journal::JournalRecord> {
@@ -1445,7 +2467,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
          let mut picks: Vec<(u64, &str, &Choice)> = self
              .choices
              .iter()
-@@ -356,7 +569,7 @@
+@@ -356,7 +629,7 @@
          let mut out = Vec::new();
          for (_, key, c) in picks {
              for _ in 0..c.count.clamp(1, max_repeat) {
@@ -1454,7 +2476,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
                      out.push(r);
                  }
              }
-@@ -370,6 +583,15 @@
+@@ -370,6 +643,15 @@
                  }
              }
          }
@@ -1470,12 +2492,46 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
          out
      }
  }
-@@ -446,7 +668,51 @@
-         assert!(u.sticky("k1").is_none());
+@@ -447,6 +729,85 @@
      }
  
-+    /// Kanmli: personal learning wins over the base, key by key; elsewhere the base applies.
      #[test]
++    fn evict_exact_count_on_equal_weak_votes_and_boundaries() {
++        // 50,001 equally weighted weak votes, no explicit choices -> exactly 50,000 remain.
++        let mut u = MemoryUser::new();
++        for i in 0..50_001u32 {
++            u.record_weak(&format!("k{i:05}"), "كلمة");
++        }
++        u.evict(50_000);
++        assert_eq!(u.weak_votes().len(), 50_000, "equal-weight weak votes must keep exact limit");
++
++        // Boundary: N == limit leaves all entries untouched.
++        u.evict(50_000);
++        assert_eq!(u.weak_votes().len(), 50_000);
++
++        // Mixed explicit + weak votes: explicit keys' weak votes survive over unchosen weak votes.
++        let mut m = MemoryUser::new();
++        m.record("explicit", "كلمة", 0, false, None);
++        m.record_weak("explicit", "كلمة");
++        for i in 0..5 {
++            m.record_weak(&format!("w{i}"), "كلمة");
++        }
++        m.evict(3);
++        let kept_weak: Vec<String> = m.weak_votes().into_iter().map(|(k, _, _)| k).collect();
++        assert_eq!(kept_weak.len(), 3);
++        assert!(kept_weak.contains(&"explicit".to_string()), "explicit key weak vote must be retained: {kept_weak:?}");
++
++        // Same equal-weight guarantee for negative evidence.
++        let mut n = MemoryUser::new();
++        for i in 0..10u32 {
++            n.record_negative(&format!("n{i}"), "كلمة");
++        }
++        n.evict(5);
++        assert_eq!(n.negatives().len(), 5);
++    }
++
++    /// Kanmli: personal learning wins over the base, key by key; elsewhere the base applies.
++    #[test]
 +    fn layered_base_under_personal() {
 +        let mut base = MemoryUser::new();
 +        base.record("9dim", "قديم", 0, false, None); // U+0642 U+062F U+064A U+0645
@@ -1522,7 +2578,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
      fn records_replay_to_the_same_choices() {
          let mut u = MemoryUser::new();
          u.record("ahlan", "أهلا", 0, false, None); // U+0623 U+0647 U+0644 U+0627
-@@ -455,7 +721,9 @@
+@@ -455,7 +816,9 @@
          for r in u.to_records(0, 16) {
              let (l, a) = (r.latin_str().unwrap(), r.arabic_str().unwrap());
              match r.kind {
@@ -1533,7 +2589,6 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
                  _ => v.record_negative(l, a),
              }
          }
-diff -ruN -x target -x .DS_Store a/data/seed/overrides.tsv b/data/seed/overrides.tsv
 --- a/data/seed/overrides.tsv
 +++ b/data/seed/overrides.tsv
 @@ -0,0 +1,83 @@
