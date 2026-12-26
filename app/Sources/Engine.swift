@@ -17,7 +17,8 @@ struct CandidateList: Decodable {
     var items: [Item] = []
 
     var isEmpty: Bool { items.isEmpty }
-    /// Arabic (and number) candidates; the raw-Latin item is always last and kept apart.
+    /// The panel numbers the visible choices. Keep engine indices even when learned Latin is first.
+    var choiceIndices: [Int] { items.indices.filter { !items[$0].isRawLatin } }
     var choices: [Item] { items.filter { !$0.isRawLatin } }
 }
 
@@ -285,10 +286,11 @@ final class Engine {
     func clearContext() { if let kn { kanmli_clear_context(kn) } }
     func setDialect(_ d: Dialect) { if let kn { kanmli_set_dialect(kn, d.rawValue) } }
     func setLearning(_ on: Bool) { if let kn { kanmli_set_learning(kn, on) } }
-    func forget() {
-        guard let kn else { return }
+    @discardableResult
+    func forget() -> Bool {
+        guard let kn else { return false }
         kanmli_forget(kn)
-        _ = kanmli_flush(kn, 1000)
+        return kanmli_flush(kn, 1000)
     }
     func flush() { if let kn { _ = kanmli_flush(kn, 500) } }
 
@@ -306,6 +308,9 @@ final class Engine {
         _ = key.withCString { k in word.withCString { w in kanmli_cancel_weak(kn, k, w) } }
     }
 
+    /// Typing ended in the text field: the plain-Space votes still waiting for a correction are written.
+    func settle() { if let kn { kanmli_settle(kn) } }
+
     /// Letters for 1–2 Latin characters typed inside an Arabic word (pos 0 start, 1 middle, 2 end).
     func letters(_ latin: String, pos: Int) -> [String] {
         guard let kn else { return [] }
@@ -320,9 +325,11 @@ final class Engine {
         return (try? decoder.decode([LearnedItem].self, from: Data(bytes: p, count: strlen(p)))) ?? []
     }
 
-    func forgetItem(latin: String, word: String) {
-        guard let kn else { return }
+    @discardableResult
+    func forgetItem(latin: String, word: String) -> Bool {
+        guard let kn else { return false }
         latin.withCString { l in word.withCString { w in kanmli_forget_item(kn, l, w) } }
+        return kanmli_flush(kn, 1000)
     }
 
     // MARK: Writing profiles, base and score
@@ -370,6 +377,19 @@ final class Engine {
     func checkProfile(_ url: URL) -> ProfileResult {
         guard let kn else { return Self.failed(loadError ?? "not ready") }
         return url.path.withCString { decode(kanmli_check_profile(kn, $0), Self.failed("unreadable")) }
+    }
+
+    /// The save panel only approves replacing the profile, never its companion listing.
+    static func listingURL(for profile: URL) -> URL {
+        let folder = profile.deletingLastPathComponent()
+        let stem = profile.deletingPathExtension().lastPathComponent
+        var n = 1
+        while true {
+            let suffix = n == 1 ? "" : " \(n)"
+            let candidate = folder.appendingPathComponent("\(stem) - listing\(suffix).txt")
+            if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+            n += 1
+        }
     }
 
     /// Save how you write (the base with your own learning over it) and a listing to read before sharing.

@@ -1,8 +1,8 @@
 #!/bin/bash
 # All automated tests, off screen: the Rust bridge (cargo test), the input method's typing logic
 # (app/Tests: the real Composer, key translation and engine, driven by synthetic keys into a mock app),
-# the two kinds of packaged copy (scripts/package.sh) started with an empty user folder, and a copy of
-# this Mac's learned words loaded by this build (counts only).
+# and both packages started with an empty user folder. Personal journal checks require an explicit
+# KANMLI_CHECK_USER_DATA=1 on a local Mac and never run in CI.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
@@ -73,10 +73,13 @@ OUT="$(KANMLI_HOME="$P/home" "$D/Kanmli.app/Contents/MacOS/Kanmli" --top --diale
 expect "and in standard Arabic" "$(printf 'blablaz\tبلابلاز')" "$OUT"
 rm -rf "$P"
 
+if [ "${KANMLI_CHECK_USER_DATA:-0}" != 1 ] || [ -n "${CI:-}" ]; then
+  echo "== skipped personal data checks (use KANMLI_CHECK_USER_DATA=1 locally to opt in)"
+  exit 0
+fi
 echo "== this Mac's learned words, loaded by this build (copies; counts only)"
-C="$BUILD/test-journal"
-rm -rf "$C"
-mkdir -p "$C"
+C="$(mktemp -d "$BUILD/test-journal.XXXXXXXX")"
+trap 'rm -rf "$C"' EXIT
 OWN="$HOME/Library/Application Support/Kanmli/user"
 if [ -f "$OWN/journal.t3j" ] || [ -f "$OWN/snapshot.t3u" ]; then
   echo "-- Kanmli's own folder"
@@ -90,4 +93,3 @@ if [ -d "$C/migrated/user" ]; then
   "$TOOL" journal-check "$C/migrated/user" --model "$MODEL"
 fi
 [ -d "$C/own" ] || [ -d "$C/migrated/user" ] || echo "skipped: no learned words on this Mac"
-rm -rf "$C"

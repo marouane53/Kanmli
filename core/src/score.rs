@@ -26,8 +26,9 @@ pub struct Score {
     path: Option<PathBuf>,
     /// Seconds east of UTC, for the local date.
     offset: i64,
-    /// Counts not written yet, by day number (days since 1970-01-01, local).
-    pending: BTreeMap<i64, Counts>,
+    /// Counts not written yet, by day number (days since 1970-01-01, local). Below zero when a
+    /// count already written was taken back.
+    pending: BTreeMap<i64, [i64; 4]>,
     unsaved: u32,
 }
 
@@ -109,6 +110,13 @@ impl Score {
         }
     }
 
+    /// Take one count back: the word was reopened right after it was counted.
+    pub fn take_back_on(&mut self, day: i64, what: usize) {
+        if what < 4 {
+            self.pending.entry(day).or_default()[what] -= 1;
+        }
+    }
+
     fn read(&self) -> BTreeMap<i64, Counts> {
         let mut m = BTreeMap::new();
         let Some(text) = self.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) else {
@@ -139,10 +147,10 @@ impl Score {
             return Ok(());
         }
         let mut all = self.read();
-        for (day, c) in std::mem::take(&mut self.pending) {
+        for (&day, c) in &self.pending {
             let e = all.entry(day).or_default();
             for i in 0..4 {
-                e[i] = e[i].saturating_add(c[i]);
+                e[i] = (i64::from(e[i]) + c[i]).clamp(0, i64::from(u32::MAX)) as u32;
             }
         }
         let oldest = self.today() - KEEP_DAYS;
@@ -153,22 +161,22 @@ impl Score {
         for (day, c) in all.range(oldest..) {
             out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", day_text(*day), c[0], c[1], c[2], c[3]));
         }
-        let tmp = path.with_extension("tsv.tmp");
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(tmp, path)
+        crate::write_atomic(&path, &out)?;
+        self.pending.clear();
+        Ok(())
     }
 
     /// Totals over the last `days` days (today included), saved and pending.
     pub fn totals(&self, days: i64) -> Counts {
         let from = self.today() - days.max(1) + 1;
-        let mut t = [0u32; 4];
         let saved = self.read();
-        for c in saved.range(from..).map(|(_, c)| c).chain(self.pending.range(from..).map(|(_, c)| c)) {
-            for i in 0..4 {
-                t[i] = t[i].saturating_add(c[i]);
-            }
+        let mut totals = [0u32; 4];
+        for (i, total) in totals.iter_mut().enumerate() {
+            let sum = saved.range(from..).map(|(_, c)| i64::from(c[i])).sum::<i64>()
+                + self.pending.range(from..).map(|(_, c)| c[i]).sum::<i64>();
+            *total = sum.clamp(0, i64::from(u32::MAX)) as u32;
         }
-        t
+        totals
     }
 }
 
@@ -184,6 +192,20 @@ mod tests {
         assert_eq!(day_text(days_from_civil(2000, 3, 1)), "2000-03-01");
         assert_eq!(parse_day("2026-12-11"), Some(days_from_civil(2026, 12, 11)));
         assert_eq!(parse_day("2026-13-01"), None);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_counts_for_retry() {
+        let dir = std::env::temp_dir().join(format!("kanmli-score-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut score = Score::new(Some(&dir));
+        score.add(COMMITTED);
+        assert!(score.save().is_err());
+        assert_eq!(score.totals(1), [1, 0, 0, 0]);
+        std::fs::create_dir_all(&dir).unwrap();
+        score.save().unwrap();
+        assert_eq!(Score::new(Some(&dir)).totals(1), [1, 0, 0, 0]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

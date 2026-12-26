@@ -17,13 +17,14 @@
 //!
 //! JSON shapes:
 //! - list: `{"raw":"salam","key":"salam","dialect":"MAG","accepted":true,"sel":0,"items":[{"t":"سلام","k":"Word"},…]}`
-//!   (the raw-Latin candidate is always the last item; `items` is empty when nothing is being typed)
+//!   (RawLatin can be first if learned, otherwise it is last; `items` is empty when nothing is being typed)
 //! - commit: `{"t":"سلام","space":true,"latin":"salam","rank":0,"arabic":true,"kind":"Word"}`
 
 use std::ffi::{c_char, CStr, CString};
+use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod learn;
 pub mod profile;
@@ -34,7 +35,6 @@ use std::sync::Arc;
 use t3a_engine::align::{align, disagreements, Habits};
 use t3a_engine::dialect::{argmax, fixed_profile, Dialect, DEFAULT_PRIOR};
 use t3a_engine::shortcuts::Shortcuts;
-use t3a_engine::journal::RECORD_SIZE;
 use t3a_engine::session::CandidateKind;
 use t3a_engine::user::MemoryUser;
 use t3a_engine::{
@@ -80,7 +80,6 @@ pub fn fixed_dialect(d: u32) -> Option<Dialect> {
     }
 }
 
-const JOURNAL: &str = "journal.t3j";
 /// The base profile in the user folder, and the marker left when a bundled base was removed.
 const BASE_FILE: &str = "base.kanmli";
 /// The base file's name before version 0.4 (still read; replaced when the base changes).
@@ -108,9 +107,6 @@ pub struct Kanmli {
     dialect: u32,
     /// The last two committed Arabic words (context for the bigram), nearest last.
     recent: Vec<String>,
-    /// Journal records this handle sent to the store's writer thread, and the journal length at open.
-    sent: u64,
-    journal_at_open: u64,
     accepted: bool,
     sel: usize,
     out: CString,
@@ -127,6 +123,9 @@ pub struct Kanmli {
     bundled_base: Option<PathBuf>,
     /// Words typed and first suggestions kept, per day (numbers only).
     score: score::Score,
+    /// What the last commit added to the score (its Latin, the day, the counts): taken back if that
+    /// word is reopened, so that a word chosen again counts once.
+    scored: Option<(String, i64, Vec<usize>)>,
     /// The default word list, and the layer built from it for `words_dialect`.
     words: words::Words,
     words_dialect: Option<Dialect>,
@@ -232,13 +231,15 @@ impl Kanmli {
             );
         }
         let latin = list.raw.clone();
-        let top = list.items.first().map(|c| c.text.clone());
-        let raw_index = list.items.len() - 1;
+        // A learned "keep Latin" preference moves RawLatin to the front. Its display text
+        // is not an Arabic word to reject when the user picks another row.
+        let top = list.items.first().filter(|c| c.kind != CandidateKind::RawLatin).map(|c| c.text.clone());
+        let raw_index = list.items.iter().position(|c| c.kind == CandidateKind::RawLatin);
         let (index, engine_how) = match how {
             KANMLI_ENTER => (index, CommitHow::Enter),
             KANMLI_PUNCT => (index, CommitHow::Punctuation),
-            KANMLI_RAW_SPACE => (raw_index, CommitHow::Space),
-            KANMLI_RAW => (raw_index, CommitHow::Enter),
+            KANMLI_RAW_SPACE => (raw_index.unwrap_or(index), CommitHow::Space),
+            KANMLI_RAW => (raw_index.unwrap_or(index), CommitHow::Enter),
             _ => (index, CommitHow::Space),
         };
         let c = self.session.commit(index, engine_how);
@@ -252,22 +253,28 @@ impl Kanmli {
                 let rejected = if c.rank > 0 { top.as_deref() } else { None };
                 self.learner.cancel(&c.key, &c.shown);
                 if let Some(store) = &self.store {
-                    self.sent += store.record_confirm(&c.key, &c.shown, rejected);
+                    store.record_confirm(&c.key, &c.shown, rejected);
                 }
                 self.learn_habit(&c.key, &c.shown, rejected);
-            } else {
+            } else if c.kind != CandidateKind::RawLatin {
                 weak = true;
                 self.learner.queue(&c.key, &c.shown);
             }
         }
         let arabic = is_arabic(&c.text);
+        self.scored = None;
         if self.learning && c.learnable && arabic && !c.key.is_empty() {
-            self.score.add(score::COMMITTED);
+            let mut counts = vec![score::COMMITTED];
             if c.rank > 0 {
-                self.score.add(score::PICKED);
+                counts.push(score::PICKED);
             } else if !weak {
-                self.score.add(score::KEPT);
+                counts.push(score::KEPT);
             }
+            let day = self.score.today();
+            for &what in &counts {
+                self.score.add_on(day, what);
+            }
+            self.scored = Some((latin.clone(), day, counts));
         }
         self.write_settled(false);
         if arabic {
@@ -302,7 +309,7 @@ impl Kanmli {
         }
         if let Some(store) = &self.store {
             for p in settled {
-                self.sent += store.record_weak(&p.key, &p.word);
+                store.record_weak(&p.key, &p.word);
             }
         }
     }
@@ -377,7 +384,7 @@ impl Kanmli {
             return false;
         };
         self.learner.cancel(key, wrong);
-        self.sent += store.record_confirm(key, fin, Some(wrong));
+        store.record_confirm(key, fin, Some(wrong));
         self.learn_habit(key, fin, Some(wrong));
         self.score.add(score::CORRECTED);
         true
@@ -447,6 +454,12 @@ impl Kanmli {
     }
 
     fn reopen(&mut self, latin: &str, rank: usize) -> String {
+        // The last word is open again: it is counted when it is committed again.
+        if let Some((_, day, counts)) = self.scored.take().filter(|(l, ..)| l == latin) {
+            for what in counts {
+                self.score.take_back_on(day, what);
+            }
+        }
         let user = scorer(&self.store, &self.words_layer);
         self.session.restore(latin, user);
         self.accepted = true;
@@ -491,26 +504,16 @@ impl Kanmli {
         self.words.rows.len()
     }
 
-    /// Wait (at most `timeout`) until the store's writer thread has appended what this handle sent.
     fn flush(&self, timeout: Duration) -> bool {
-        let Some(store) = &self.store else {
-            return true;
-        };
-        let path = store.dir().join(JOURNAL);
-        let want = self.journal_at_open + self.sent * RECORD_SIZE as u64;
-        let start = Instant::now();
-        let mut last = 0u64;
-        loop {
-            let len = std::fs::metadata(&path).map_or(0, |m| m.len());
-            // A shorter journal means a compaction ran: everything before it is in the snapshot.
-            if len >= want || len < last {
-                return true;
-            }
-            last = len;
-            if start.elapsed() >= timeout {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        self.store.as_ref().is_none_or(|store| store.flush(timeout))
+    }
+
+    /// Refresh at focus/menu boundaries, outside the ordinary key path. Drain our own
+    /// writes before tailing so a snapshot reload cannot discard queued local learning.
+    fn refresh_learning(&mut self) {
+        let Some(store) = &self.store else { return };
+        if store.flush(Duration::from_millis(100)) && store.sync_changed() {
+            self.rebuild_habits();
         }
     }
 }
@@ -521,9 +524,16 @@ fn io_err(msg: &str) -> std::io::Error {
 
 /// Write `text` to `path` through a temporary file in the same folder.
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp-kanmli");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    // Never truncate another file, including an existing scratch file with the same stem.
+    let tmp = path.with_extension(format!("tmp-kanmli-{}", std::process::id()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(text.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Writing profiles and the base layer (see `profile.rs`).
@@ -614,8 +624,10 @@ impl Kanmli {
     fn backup(&mut self) -> std::io::Result<PathBuf> {
         let dir = self.user_dir.clone().ok_or_else(|| io_err("no user folder"))?;
         self.write_settled(false);
-        self.flush(Duration::from_millis(500));
-        let _ = self.score.save();
+        if !self.flush(Duration::from_millis(500)) {
+            return Err(io_err("cannot back up unsaved learning"));
+        }
+        self.score.save()?;
         let root = dir.parent().unwrap_or(&dir).join("backups");
         let stamp = self.local_stamp();
         let mut target = root.join(format!("user-{stamp}"));
@@ -650,10 +662,23 @@ impl Kanmli {
         if p.is_empty() {
             return Err(io_err("nothing learned yet that differs from Kanmli's own suggestions"));
         }
-        write_atomic(path, &p.write())?;
+        let text = p.write();
         if let Some(l) = listing {
-            let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("the profile");
-            std::fs::write(l, p.listing(&Profile::note_for_owner(file), &|w| self.in_dictionary(w)))?;
+            if l == path {
+                return Err(io_err("choose different files for the profile and its listing"));
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("the profile");
+            let contents = p.listing(&Profile::note_for_owner(name), &|w| self.in_dictionary(w));
+            // Check at creation too. A file may have appeared after the save panel closed.
+            let mut file = std::fs::File::create_new(l)?;
+            let result = file.write_all(contents.as_bytes()).and_then(|_| file.sync_all());
+            drop(file);
+            if let Err(err) = result.and_then(|_| write_atomic(path, &text)) {
+                let _ = std::fs::remove_file(l);
+                return Err(err);
+            }
+        } else {
+            write_atomic(path, &text)?;
         }
         Ok(p)
     }
@@ -699,28 +724,28 @@ impl Kanmli {
             }
             self.write_base(&p)?;
         } else if let Some(store) = &self.store {
-            let mut sent = 0;
             for (k, list) in &p.keys {
                 for e in list.iter().filter(|e| matches!(e.how, How::Chosen | How::Latin)).rev() {
                     let w = if e.how == How::Latin { t3a_engine::user::RAW_LATIN } else { e.word.as_str() };
                     for _ in 0..e.strength {
-                        sent += store.record_confirm(k, w, None);
+                        store.record_confirm(k, w, None);
                     }
                 }
                 for e in list.iter().filter(|e| e.how == How::Often) {
                     for _ in 0..e.strength * profile::OFTEN_MIN {
-                        sent += store.record_weak(k, &e.word);
+                        store.record_weak(k, &e.word);
                     }
                 }
                 for e in list.iter().filter(|e| e.how == How::Rejected) {
                     for _ in 0..e.strength {
-                        sent += store.record_negative(k, &e.word);
+                        store.record_negative(k, &e.word);
                     }
                 }
             }
-            self.sent += sent;
-            self.flush(Duration::from_millis(1000));
             self.rebuild_habits();
+            if !self.flush(Duration::from_millis(1000)) {
+                return Err(io_err("profile entries could not all be saved to disk"));
+            }
         }
         Ok(p)
     }
@@ -906,8 +931,6 @@ impl Kanmli {
             learning: false,
             dialect: KANMLI_DARIJA,
             recent: Vec::new(),
-            sent: 0,
-            journal_at_open: 0,
             accepted: true,
             sel: 0,
             out: CString::default(),
@@ -918,6 +941,7 @@ impl Kanmli {
             base_source: BaseSource::None,
             bundled_base: None,
             score: score::Score::new(None),
+            scored: None,
             words: words::Words::default(),
             words_dialect: None,
             words_layer: None,
@@ -1015,9 +1039,6 @@ pub unsafe extern "C" fn kanmli_open(model_path: *const c_char, user_dir: *const
         let store = dir
             .as_ref()
             .and_then(|d| UserStore::open_with(d, false, true).ok());
-        let journal_at_open = store.as_ref().map_or(0, |s| {
-            std::fs::metadata(s.dir().join(JOURNAL)).map_or(0, |m| m.len())
-        });
         let mut kn = Kanmli {
             engine,
             session: Session::new(engine, settings_for(KANMLI_DARIJA, &Habits::default())),
@@ -1025,8 +1046,6 @@ pub unsafe extern "C" fn kanmli_open(model_path: *const c_char, user_dir: *const
             learning: true,
             dialect: KANMLI_DARIJA,
             recent: Vec::new(),
-            sent: 0,
-            journal_at_open,
             accepted: true,
             sel: 0,
             out: CString::default(),
@@ -1037,6 +1056,7 @@ pub unsafe extern "C" fn kanmli_open(model_path: *const c_char, user_dir: *const
             base_source: BaseSource::None,
             bundled_base: None,
             score: score::Score::new(None),
+            scored: None,
             words: words::Words::default(),
             words_dialect: None,
             words_layer: None,
@@ -1164,7 +1184,10 @@ pub unsafe extern "C" fn kanmli_reset(kn: *mut Kanmli) {
 #[no_mangle]
 pub unsafe extern "C" fn kanmli_clear_context(kn: *mut Kanmli) {
     if let Some(kn) = unsafe { handle(kn) } {
-        kn.recent.clear();
+        guard((), || {
+            kn.recent.clear();
+            kn.refresh_learning();
+        })
     }
 }
 
@@ -1250,9 +1273,9 @@ pub unsafe extern "C" fn kanmli_forget(kn: *mut Kanmli) {
         guard((), || {
             if let Some(store) = &kn.store {
                 store.wipe();
-                kn.sent += 1;
             }
             kn.recent.clear();
+            kn.scored = None;
             kn.learner.pending.clear();
             kn.rebuild_habits();
         })
@@ -1268,8 +1291,8 @@ pub unsafe extern "C" fn kanmli_flush(kn: *mut Kanmli, timeout_ms: u32) -> bool 
     unsafe { handle(kn) }.is_none_or(|l| {
         guard(false, || {
             l.write_settled(false);
-            let _ = l.score.save();
-            l.flush(Duration::from_millis(timeout_ms as u64))
+            let score_saved = l.score.save().is_ok();
+            l.flush(Duration::from_millis(timeout_ms as u64)) && score_saved
         })
     })
 }
@@ -1284,7 +1307,9 @@ pub unsafe extern "C" fn kanmli_export(kn: *mut Kanmli, path: *const c_char) -> 
         return false;
     };
     guard(false, || {
-        kn.flush(Duration::from_millis(500));
+        if !kn.flush(Duration::from_millis(500)) {
+            return false;
+        }
         let Some(store) = &kn.store else {
             return false;
         };
@@ -1316,9 +1341,8 @@ pub unsafe extern "C" fn kanmli_import(kn: *mut Kanmli, path: *const c_char) -> 
         };
         match store.import(&file, false) {
             Ok(n) => {
-                kn.sent += n as u64;
                 kn.rebuild_habits();
-                n as i32
+                if kn.flush(Duration::from_millis(1000)) { n as i32 } else { -1 }
             }
             Err(_) => -1,
         }
@@ -1363,6 +1387,19 @@ pub unsafe extern "C" fn kanmli_cancel_weak(kn: *mut Kanmli, key: *const c_char,
     guard(false, || kn.learner.cancel(&k, &w))
 }
 
+/// Typing ended in this text field (the input method was deactivated there): no correction can
+/// follow, so the weak votes still inside their correction window are written now. Without this
+/// they wait in memory for a later commit or `kanmli_close`, and are lost if the process is killed.
+///
+/// # Safety
+/// `kn` is NULL or a live pointer from `kanmli_open`.
+#[no_mangle]
+pub unsafe extern "C" fn kanmli_settle(kn: *mut Kanmli) {
+    if let Some(kn) = unsafe { handle(kn) } {
+        guard((), || kn.write_settled(true));
+    }
+}
+
 /// Letters to offer for `latin` (1–2 characters) typed inside an Arabic word. `pos`: 0 the word
 /// continues after the caret only, 1 on both sides, 2 before the caret only. JSON `{"raw","items"}`.
 ///
@@ -1387,7 +1424,10 @@ pub unsafe extern "C" fn kanmli_recent(kn: *mut Kanmli, n: u32) -> *const c_char
     let Some(kn) = (unsafe { handle(kn) }) else {
         return empty();
     };
-    let s = guard(String::from("[]"), || kn.recent_json(n as usize));
+    let s = guard(String::from("[]"), || {
+        kn.refresh_learning();
+        kn.recent_json(n as usize)
+    });
     kn.set_out(s)
 }
 
@@ -1406,7 +1446,7 @@ pub unsafe extern "C" fn kanmli_forget_item(kn: *mut Kanmli, latin: *const c_cha
         let w = if w.is_empty() { t3a_engine::user::RAW_LATIN.to_string() } else { w };
         kn.learner.cancel(&l, &w);
         if let Some(store) = &kn.store {
-            kn.sent += store.forget(&l, &w);
+            store.forget(&l, &w);
         }
         kn.rebuild_habits();
     })

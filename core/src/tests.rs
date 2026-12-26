@@ -4,6 +4,7 @@
 use super::*;
 use std::ffi::CString;
 use std::path::PathBuf;
+use std::time::Instant;
 
 fn model() -> Option<CString> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/type3arabi.dat");
@@ -164,6 +165,28 @@ fn commit_modes() {
 }
 
 #[test]
+fn a_learned_latin_choice_still_commits_latin_without_scoring_an_arabic_word() {
+    let dir = tempdir("latin-first");
+    let Some(h) = open(Some(&dir)) else { return };
+    type_word(&h, "salam");
+    unsafe { kanmli_commit(h.0, 0, KANMLI_RAW) };
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    for how in [KANMLI_RAW, KANMLI_RAW_SPACE, KANMLI_SPACE] {
+        assert_eq!(items(&type_word(&h, "salam"))[0], "salam");
+        let c = s(unsafe { kanmli_commit(h.0, 0, how) });
+        assert_eq!(field(&c, "t"), "salam");
+        assert_eq!(field(&c, "kind"), "RawLatin");
+        assert_eq!(field(&c, "weak"), "false");
+        assert_eq!(field(&c, "space"), if how == KANMLI_RAW { "false" } else { "true" });
+    }
+    unsafe { kanmli_settle(h.0) };
+    let score = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(num(&score, "committed"), 0);
+    assert_eq!(num(&score, "kept"), 0);
+}
+
+#[test]
 fn digits_only_stay_a_number() {
     let Some(h) = open(None) else { return };
     let j = type_word(&h, "2026");
@@ -240,6 +263,57 @@ fn learning_survives_close_and_reopen_and_forget_wipes_it() {
 }
 
 #[test]
+fn flush_tracks_our_writer_through_compaction_and_skipped_records() {
+    let dir = tempdir("receipts");
+    let Some(h) = open(Some(&dir)) else { return };
+    for i in 0..1100 {
+        assert!(unsafe { kanmli_correct(h.0, cs(&format!("w{i}")).as_ptr(), cs("برد").as_ptr(), cs("بارد").as_ptr()) });
+    }
+    assert!(unsafe { kanmli_flush(h.0, 10000) });
+    assert!(dir.join("snapshot.t3u").is_file());
+    assert!(unsafe { kanmli_flush(h.0, 500) });
+    type_word(&h, "abcdefghijklmnopqrstuvwxyzabcdefghijk");
+    unsafe { kanmli_commit(h.0, 0, KANMLI_RAW) };
+    assert!(unsafe { kanmli_flush(h.0, 500) });
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    assert!(s(unsafe { kanmli_recent(h.0, 5) }).contains("بارد"));
+}
+
+#[test]
+fn failed_journal_writes_block_flush_and_export() {
+    let dir = tempdir("append-error");
+    let Some(h) = open(Some(&dir)) else { return };
+    std::fs::create_dir(dir.join("journal.t3j")).unwrap();
+    learn_second(&h, "salam");
+    assert!(!unsafe { kanmli_flush(h.0, 1000) });
+    let dest = dir.join("out.t3learn");
+    assert!(!unsafe { kanmli_export(h.0, cs(dest.to_str().unwrap()).as_ptr()) });
+    assert!(!dest.exists());
+    std::fs::remove_dir(dir.join("journal.t3j")).unwrap();
+    unsafe { kanmli_forget(h.0) };
+    assert!(unsafe { kanmli_flush(h.0, 1000) });
+}
+
+#[test]
+fn forget_reaches_an_already_open_handle_on_focus_and_in_the_menu() {
+    let dir = tempdir("two-handles");
+    let Some(a) = open(Some(&dir)) else { return };
+    let second = learn_second(&a, "salam");
+    assert!(unsafe { kanmli_flush(a.0, 2000) });
+    let b = open(Some(&dir)).unwrap();
+    let c = open(Some(&dir)).unwrap();
+    assert_eq!(top_for(&b, "salam"), second);
+    unsafe { kanmli_forget(a.0) };
+    assert!(unsafe { kanmli_flush(a.0, 2000) });
+    unsafe { kanmli_clear_context(b.0) };
+    assert_ne!(top_for(&b, "salam"), second);
+    assert_eq!(s(unsafe { kanmli_recent(c.0, 5) }), "[]");
+    let fresh = open(Some(&dir)).unwrap();
+    assert_eq!(s(unsafe { kanmli_recent(fresh.0, 5) }), "[]");
+}
+
+#[test]
 fn learning_off_records_nothing() {
     let dir = tempdir("nolearn");
     {
@@ -280,12 +354,10 @@ fn export_then_import_into_a_fresh_store() {
 fn journal_kinds(dir: &Path) -> Vec<(u8, String, String)> {
     let bytes = std::fs::read(dir.join("journal.t3j")).unwrap_or_default();
     bytes
-        .chunks_exact(t3a_engine::journal::RECORD_SIZE)
-        .filter_map(|c| {
-            let mut b = [0u8; 128];
-            b.copy_from_slice(c);
-            t3a_engine::journal::JournalRecord::from_bytes(&b)
-        })
+        .as_chunks::<{ t3a_engine::journal::RECORD_SIZE }>()
+        .0
+        .iter()
+        .filter_map(t3a_engine::journal::JournalRecord::from_bytes)
         .map(|r| (r.kind, r.latin_str().unwrap_or("").to_string(), r.arabic_str().unwrap_or("").to_string()))
         .collect()
 }
@@ -318,6 +390,25 @@ fn space_on_the_top_word_is_a_weak_vote_written_after_the_window() {
     let h = open(Some(&dir)).unwrap();
     assert_eq!(top_for(&h, "salam"), top);
     assert_eq!(s(unsafe { kanmli_recent(h.0, 5) }), "[]", "a weak vote is not a learned choice");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When typing ends in a text field no correction can follow, so the votes still waiting are
+/// written then. A process that is killed never closes its session.
+#[test]
+fn weak_votes_are_written_when_typing_ends() {
+    let dir = tempdir("settle");
+    let Some(h) = open(Some(&dir)) else { return };
+    let top = top_for(&h, "salam");
+    type_word(&h, "salam");
+    unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) };
+    unsafe { kanmli_settle(h.0) };
+    assert!(unsafe { kanmli_flush(h.0, 2000) });
+    assert_eq!(journal_kinds(&dir), vec![(7, "salam".to_string(), top)], "written before any close");
+    let sc = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!((field(&sc, "committed"), field(&sc, "kept")), ("1", "1"), "{sc}");
+    unsafe { kanmli_settle(std::ptr::null_mut()) };
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -696,6 +787,42 @@ fn the_score_counts_words_and_first_choices_only() {
     for l in file.lines().filter(|l| !l.starts_with('#')) {
         assert!(l.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '\t'), "numbers only: {l}");
     }
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Backspace right after a word opens it again. Chosen again, it is still one word typed: it used to
+/// count twice, which lowered "First choice right".
+#[test]
+fn a_word_reopened_and_chosen_again_counts_once() {
+    let (root, dir) = nested("score-reopen");
+    let Some(h) = open(Some(&dir)) else { return };
+    let score = |h: &H| {
+        let sc = s(unsafe { kanmli_score(h.0, 7) });
+        (num(&sc, "committed"), num(&sc, "kept"), num(&sc, "picked"), num(&sc, "corrected"))
+    };
+    type_word(&h, "salam");
+    let c = s(unsafe { kanmli_commit(h.0, 0, KANMLI_PICK) }); // the first suggestion, picked
+    assert_eq!(score(&h), (1, 1, 0, 0));
+    assert!(unsafe { kanmli_flush(h.0, 2000) }); // the count is in the file already
+    let latin = cs(field(&c, "latin"));
+    unsafe { kanmli_reopen(h.0, latin.as_ptr(), 0) };
+    assert_eq!(score(&h), (0, 0, 0, 0), "an open word is not a typed word yet");
+    unsafe { kanmli_commit(h.0, 1, KANMLI_SPACE) }; // another suggestion this time
+    assert_eq!(score(&h), (1, 0, 1, 0));
+    // A plain Space, reopened and kept: one word, kept once its vote settles.
+    type_word(&h, "daba");
+    let c = s(unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) });
+    let (key, word, latin) = (cs(field(&c, "key")), cs(field(&c, "t")), cs(field(&c, "latin")));
+    unsafe { kanmli_reopen(h.0, latin.as_ptr(), 0) };
+    assert!(unsafe { kanmli_cancel_weak(h.0, key.as_ptr(), word.as_ptr()) }); // as the input method does
+    unsafe { kanmli_commit(h.0, 0, KANMLI_SPACE) };
+    // Reopening another spelling than the last word's takes nothing back.
+    unsafe { kanmli_reopen(h.0, cs("bghit").as_ptr(), 0) };
+    unsafe { kanmli_reset(h.0) };
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    assert_eq!(score(&h), (2, 1, 1, 0));
     drop(h);
     let _ = std::fs::remove_dir_all(&root);
 }

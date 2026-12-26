@@ -31,7 +31,10 @@ pub const KIND_FORGET: u8 = 9;
 
 /// The kinds that carry learning (export, import).
 pub fn is_learning_kind(kind: u8) -> bool {
-    matches!(kind, KIND_CHOOSE | KIND_NEGATIVE | KIND_WEAK | KIND_CONFIRM | KIND_FORGET)
+    matches!(
+        kind,
+        KIND_CHOOSE | KIND_NEGATIVE | KIND_WEAK | KIND_CONFIRM | KIND_FORGET
+    )
 }
 
 #[repr(C)]

@@ -1,0 +1,15 @@
+| list | dialect | n | first choice | in first 3 |
+|---|---|---|---|---|
+| upstream EGY rows | egyptian | 41 | 80.5% (33) | 97.6% (40) |
+| upstream LEV rows | levantine | 87 | 74.7% (65) | 88.5% (77) |
+| upstream GLF rows | gulf | 18 | 94.4% (17) | 100.0% (18) |
+| upstream IRQ rows | iraqi | 7 | 85.7% (6) | 85.7% (6) |
+| upstream MAG rows | darija | 20 | 90.0% (18) | 100.0% (20) |
+| upstream MSA rows | standard | 20 | 90.0% (18) | 95.0% (19) |
+| upstream rows for every dialect (*) | darija | 200 | 85.0% (170) | 97.5% (195) |
+| upstream rows for every dialect (*) | standard | 200 | 83.5% (167) | 95.5% (191) |
+| upstream rows for every dialect (*) | egyptian | 200 | 89.0% (178) | 97.0% (194) |
+| upstream rows for every dialect (*) | levantine | 200 | 87.5% (175) | 97.5% (195) |
+| upstream rows for every dialect (*) | gulf | 200 | 89.0% (178) | 97.5% (195) |
+| upstream rows for every dialect (*) | iraqi | 200 | 86.0% (172) | 97.0% (194) |
+| upstream rows for every dialect (*) | auto | 200 | 90.0% (180) | 97.5% (195) |

@@ -85,6 +85,7 @@ private final class CandidateView: NSView {
 
     private var rows: [Row] = []
     private var selected = 0
+    private var rawSelected = false
     private var latin = ""
     private var footer = ""
     private var more = false
@@ -100,10 +101,11 @@ private final class CandidateView: NSView {
 
     func update(list: CandidateList, selected: Int, expanded: Bool, dialect: Dialect, toast: String?) {
         toastText = toast
-        let choices = list.items.enumerated().filter { !$0.element.isRawLatin }
+        let choices = list.choiceIndices
+        rawSelected = list.items.indices.contains(selected) && list.items[selected].isRawLatin
         let shown = expanded ? choices : Array(choices.prefix(Settings.collapsedCount))
         rows = shown.enumerated().map { (pos, e) in
-            Row(text: e.element.t, label: pos < 9 ? "⌥\(pos + 1)" : "", index: e.offset)
+            Row(text: list.items[e].t, label: pos < 9 ? "⌥\(pos + 1)" : "", index: e)
         }
         more = !expanded && choices.count > shown.count
         self.selected = selected
@@ -175,7 +177,7 @@ private final class CandidateView: NSView {
 
         // Footer: the Latin as typed (Esc / Shift+Space keep it) and the dialect.
         let footY = y + 4
-        let latinLine = latin.isEmpty ? "" : "\(latin)  ⎋"
+        let latinLine = latin.isEmpty ? "" : (rawSelected ? "✓  " : "") + "\(latin)  ⎋"
         (latinLine as NSString).draw(in: NSRect(x: pad + 2, y: footY, width: bounds.width / 2, height: 16),
                                      withAttributes: [.font: smallFont, .foregroundColor: c.dim, .paragraphStyle: ltr])
         let right = more ? "▾  \(footer)" : footer

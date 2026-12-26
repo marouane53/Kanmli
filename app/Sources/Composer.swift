@@ -113,7 +113,6 @@ final class Composer {
     var now: () -> Date = Date.init
 
     var composing: Bool { !list.isEmpty }
-    private var choiceCount: Int { max(0, list.items.count - 1) }   // the raw-Latin item is last
 
     init(engine: Engine, display: CandidateDisplay) {
         self.engine = engine
@@ -139,6 +138,7 @@ final class Composer {
         if composing { commit(.enter, client: client) }
         settle(client: client)
         finalize(all: true)
+        engine.settle()   // the recent words are forgotten below: no correction can follow
         reset()
         display.hide()
     }
@@ -196,8 +196,8 @@ final class Composer {
 
         // ⌥1…⌥9: choose a candidate.
         if composing && k.option && !k.command && !k.control, let digit = Key.digitRow[code], digit != "0",
-           let n = digit.wholeNumberValue, n - 1 < choiceCount {
-            selected = n - 1
+           let n = digit.wholeNumberValue, list.choiceIndices.indices.contains(n - 1) {
+            selected = list.choiceIndices[n - 1]
             commit(.pick, client: client)
             return true
         }
@@ -284,7 +284,9 @@ final class Composer {
         default:
             break
         }
-        guard let s = character(for: k) else { return layout != nil }   // dead key pending: swallow it
+        // No character: a dead key waiting for its next key is kept; a key that types nothing
+        // (F1…, Help, Clear) goes to the app.
+        guard let s = character(for: k) else { return layout?.hasPendingDeadKey ?? false }
         if s.count == 1, let c = s.first, !k.option, isWordStart(c) {
             let touching = touchingArabic(client: client)
             let l = engine.push(c)
@@ -386,17 +388,19 @@ final class Composer {
     }
 
     private func move(_ delta: Int, client: TextClient) {
-        guard choiceCount > 0 else { return }
+        let rows = list.choiceIndices
+        guard !rows.isEmpty else { return }
         navigated = true
-        if !expanded && (delta > 1 || selected + delta >= Settings.collapsedCount) { expanded = true }
-        var s = selected + delta
+        // From a selected Latin footer, Down enters the first row and Up enters the last.
+        let current = rows.firstIndex(of: selected) ?? (delta > 0 ? -1 : rows.count)
+        var next = current + delta
         if delta == 1 || delta == -1 {
-            s = (s + choiceCount) % choiceCount   // wrap
+            next = (next + rows.count) % rows.count
         } else {
-            s = min(max(0, s), choiceCount - 1)
+            next = min(max(0, next), rows.count - 1)
         }
-        selected = s
-        if selected >= Settings.collapsedCount { expanded = true }   // keep the highlight visible
+        selected = rows[next]
+        if delta > 1 || next >= Settings.collapsedCount { expanded = true }
         showPanel(client: client)
     }
 
@@ -442,7 +446,7 @@ final class Composer {
         switch how {
         case .raw: text = raw
         case .rawSpace: text = raw + " "
-        default: text = selected < choiceCount ? list.items[selected].t : (list.items.first?.t ?? raw)
+        default: text = list.choiceIndices.contains(selected) ? list.items[selected].t : (list.items.first?.t ?? raw)
         }
         engine.reset()
         client.insert(text)
@@ -465,7 +469,7 @@ final class Composer {
 
     /// A row clicked in the panel.
     func pick(_ index: Int, client: TextClient) {
-        guard composing, index >= 0, index < choiceCount else { return }
+        guard composing, list.choiceIndices.contains(index) else { return }
         selected = index
         commit(.pick, client: client)
     }
@@ -491,7 +495,7 @@ final class Composer {
         }
         list = l
         selected = l.sel
-        expanded = selected >= Settings.collapsedCount
+        expanded = (l.choiceIndices.firstIndex(of: selected) ?? 0) >= Settings.collapsedCount
         navigated = false
         client.setMarked(l.raw, replacing: range)
         showPanel(client: client)

@@ -107,7 +107,13 @@ pub fn distinct_prior(q: [u8; 6], pi: &Posterior, params: &EngineParams) -> f32 
     let own = dequantize_lp(q[d]);
     let other = (0..6)
         .filter(|&o| o != d)
-        .map(|o| if q[o] == 255 { params.unseen_dialect_lp } else { dequantize_lp(q[o]) })
+        .map(|o| {
+            if q[o] == 255 {
+                params.unseen_dialect_lp
+            } else {
+                dequantize_lp(q[o])
+            }
+        })
         .fold(f32::NEG_INFINITY, f32::max);
     params.distinct_bonus * (own - other).clamp(0.0, params.distinct_cap)
 }

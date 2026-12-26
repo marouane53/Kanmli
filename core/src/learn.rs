@@ -82,12 +82,16 @@ impl Learner {
     }
 }
 
-/// Arabic letters only (marks allowed): no spaces, digits, Latin or punctuation.
+/// Arabic letters only (marks allowed): no spaces, digits, Latin or punctuation. The letters are
+/// those of the default word list (`words::is_arabic_text`), the Arabic Supplement included (the
+/// Moroccan ݣ, U+0763).
 pub fn is_arabic_word(s: &str) -> bool {
     let base = t3a_engine::arabic::strip_marks(s);
     !base.is_empty()
         && base.chars().all(|c| {
-            ('\u{0621}'..='\u{064A}').contains(&c) || ('\u{0671}'..='\u{06D3}').contains(&c)
+            ('\u{0621}'..='\u{064A}').contains(&c)
+                || ('\u{0671}'..='\u{06D3}').contains(&c)
+                || ('\u{0750}'..='\u{077F}').contains(&c)
         })
 }
 
@@ -189,6 +193,15 @@ mod tests {
         assert!(!is_plausible_correction("قال", "مكتوب"));
         assert!(!is_plausible_correction("برد", "برد2"));
         assert!(is_arabic_word("ڭال"));
+    }
+
+    /// ݣ (U+0763) is how the default word list writes the Moroccan g; ڭ (U+06AD) is the other form.
+    #[test]
+    fn both_forms_of_the_moroccan_gaf_are_arabic_letters() {
+        assert!(is_arabic_word("نݣليزية"));
+        assert!(is_plausible_correction("نكليزية", "نݣليزية"));
+        assert!(is_plausible_correction("نݣليزية", "نڭليزية"));
+        assert!(!is_arabic_word("ما شاء الله"), "a correction is one word");
     }
 
     #[test]

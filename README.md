@@ -127,13 +127,15 @@ Kanmli ranks words in layers. From the bottom:
   Backspace twice to reopen the word and pick another, or erase it and type it again. It learns only when
   the final word is Arabic and close to the one it replaced.
 - **Recently learned…** lists the last 20 things learned, with a way to remove one. **Forget everything I
-  learned…** removes your own learning; the base and the default word list stay.
+  learned…** clears the active learning store. The base, default word list, saved profiles and existing
+  backups stay. Kanmli warns you if it cannot confirm the reset on disk.
 - **First choice right: 93% of 412 words (last 7 days)** in the menu: how often the first suggestion was
   the word you kept.
 
 **Writing profiles.** Kanmli can save what it learned from you as a writing profile, a small text file
 (`My writing.kanmli`) that another copy of Kanmli can use as its base, so it starts out knowing how you
-write. In the menu: **Save my writing…** (saves the profile and, next to it, a listing to read),
+write. **Save my writing…** creates a readable listing next to the profile. If the listing already
+exists, Kanmli numbers the new one, even when you replace the profile. The menu also offers
 **Use my writing as the base…**, **Load a writing profile…** (as the base, or added to your own learning),
 **Remove the base…**. A profile holds only what differs from Kanmli's own suggestions:
 
@@ -191,7 +193,12 @@ scripts/install.sh
   registers it. `scripts/uninstall.sh` removes it and keeps your learned words (`--purge` deletes them).
 - `scripts/test.sh` runs every automated test, off screen: the Rust bridge (learning, layers, dialects,
   profiles, word list), the input method's key handling driven by synthetic key presses on French and
-  US layouts, and both kinds of packaged copy started with an empty user folder.
+  US layouts, and both kinds of packaged copy started with an empty user folder. To check a copy of
+  this Mac's learned data as well, run `KANMLI_CHECK_USER_DATA=1 scripts/test.sh` locally. CI always
+  skips personal data.
+- `scripts/check-accuracy.sh` compares all 301 public first choices and the first-choice and top-three
+  scores in `eval/baseline/` with the shipped defaults enabled. These files reflect commit `f0b9354`.
+  Review each changed spelling before updating the baseline for an intentional language change.
 - `scripts/eval.sh` measures accuracy. With your own list (one word per line: the Latin, a Tab, the
   Arabic you expect, alternatives separated by `|`), `scripts/eval.sh my-words.tsv` shows the score and
   every miss; `--dialect egyptian` picks a dialect. `scripts/eval.sh --dialects` measures upstream's rows
@@ -200,11 +207,11 @@ scripts/install.sh
   `INSTALL.txt`, the licences). With a profile file, it builds a copy with that profile as its base.
 
 **The default word list.** `data/default-words.tsv`, one row per spelling, four columns separated by tabs:
-the Latin as typed, the Arabic (letters and harakat; a two-word name may have one space), `word` or
+the Latin as typed, the Arabic (letters and harakat; up to three words, with single spaces), `word` or
 `name`, and the dialects it applies to (`MAG` for Darija, `MSA`, `EGY`, `LEV`, `GLF`, `IRQ`, several
 separated by commas, or `all`). `scripts/build.sh` checks it and stops at a problem, with its line: a
 column missing, a character that is not Arabic, or two rows that give different words for the same
-spelling and dialect. In this version the list is empty. A listed word is matched on the whole typed
+spelling and dialect. A listed word is matched on the whole typed
 spelling only: it is not found behind a prefix typed in the same word (`w`, `b`, `l`, `f`, the article).
 
 ## Licences and credits

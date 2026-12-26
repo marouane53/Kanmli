@@ -26,12 +26,14 @@ void kanmli_clear_context(Kanmli *kn);
 void kanmli_set_dialect(Kanmli *kn, uint32_t dialect);
 uint32_t kanmli_dialect(Kanmli *kn);
 void kanmli_set_learning(Kanmli *kn, bool on);
+// Forget active learning. Check kanmli_flush afterwards to confirm journal and snapshot cleanup.
 void kanmli_forget(Kanmli *kn);
 bool kanmli_flush(Kanmli *kn, uint32_t timeout_ms);
 bool kanmli_export(Kanmli *kn, const char *path);
 int32_t kanmli_import(Kanmli *kn, const char *path);
 bool kanmli_correct(Kanmli *kn, const char *key, const char *wrong, const char *fin);
 bool kanmli_cancel_weak(Kanmli *kn, const char *key, const char *word);
+void kanmli_settle(Kanmli *kn);
 const char *kanmli_letters(Kanmli *kn, const char *latin, uint32_t pos);
 const char *kanmli_recent(Kanmli *kn, uint32_t n);
 void kanmli_forget_item(Kanmli *kn, const char *latin, const char *word);
@@ -43,6 +45,7 @@ void kanmli_set_utc_offset(Kanmli *kn, int32_t seconds_east);
 void kanmli_set_bundled_base(Kanmli *kn, const char *path);
 const char *kanmli_base_info(Kanmli *kn);
 const char *kanmli_check_profile(Kanmli *kn, const char *path);
+// The optional listing is created exclusively. An existing listing fails the save before the profile changes.
 const char *kanmli_save_profile(Kanmli *kn, const char *path, const char *listing_path, const char *name);
 const char *kanmli_use_as_base(Kanmli *kn);
 const char *kanmli_load_profile(Kanmli *kn, const char *path, bool as_base);

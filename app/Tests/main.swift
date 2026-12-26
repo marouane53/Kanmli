@@ -339,6 +339,20 @@ do {   // punctuation and numbers
     t = fresh(KeyLayout.frenchPC)   // dead key then a vowel starts a word with ê folded to e
     t.key(33); t.key(14)
     check(t.composer.list.raw == "ê", "AZERTY dead key ^ + e starts a word", "raw=\(t.composer.list.raw)")
+
+    // Keys that type no character go to the app when no word is being typed; only a dead key is kept.
+    for layoutID in [KeyLayout.frenchPC, KeyLayout.us] {
+        let L = layoutID == KeyLayout.frenchPC ? "AZERTY" : "US"
+        t = fresh(layoutID)
+        let keys: [(String, UInt16)] = [("F1", 122), ("F2", 120), ("F5", 96), ("F12", 111), ("Help", 114), ("Clear", 71)]
+        for (name, code) in keys {
+            check(!t.composer.handle(KeyPress(keyCode: code), client: t.client),
+                  "\(L): \(name) with no word being typed goes to the app")
+        }
+        check(t.client.string.isEmpty && !t.composer.composing, "\(L): and nothing is typed for them")
+    }
+    t = fresh(KeyLayout.frenchPC)
+    check(t.composer.handle(KeyPress(keyCode: 33), client: t.client), "AZERTY: the dead key ^ alone is kept for the next key")
 }
 
 do {   // dialects and ⌃⇧D
@@ -394,6 +408,39 @@ func learningTypist(_ layoutID: String = KeyLayout.frenchPC) -> (Typist, Engine,
     Settings.learning = true
     let (c, e) = makeComposer(layoutID, userDir: dir)
     return (Typist(composer: c, layout: c.layout!), e, dir)
+}
+
+do {
+    let (t, e, _) = learningTypist()
+    defer { e.close() }
+    t.type("salam"); t.key(Key.escape); t.key(Key.space)
+    t.type("salam"); t.key(Key.escape)
+    check(t.client.string == "salam salam", "Esc keeps the spelling after Latin moves to first")
+    t.key(Key.space); t.type("salam"); t.key(Key.space, shift: true)
+    check(t.client.string == "salam salam salam ", "Shift+Space keeps learned Latin with one space")
+    t.type("salam")
+    let rows = t.composer.list.choiceIndices
+    check(rows.first == 1 && rows.count > 1, "Latin is separate from numbered rows")
+    if let first = rows.first, let last = rows.last {
+        t.key(Key.up)
+        check(t.composer.selected == last, "Up from Latin selects the last visible choice")
+        t.key(Key.down)
+        check(t.composer.selected == first, "Down wraps to the first visible choice")
+        let word = t.composer.list.items[first].t
+        t.key(18, option: true)
+        check(t.client.string.hasSuffix(word + " "), "Option+1 picks the first displayed word")
+    }
+}
+
+do {
+    let (t, e, _) = learningTypist()
+    defer { e.close() }
+    t.type("salam"); t.key(Key.escape); t.key(Key.space); t.type("salam")
+    if let last = t.composer.list.choiceIndices.last {
+        let word = t.composer.list.items[last].t
+        t.composer.pick(last, client: t.client)
+        check(t.client.string.hasSuffix(word + " "), "clicking the last visible choice still works")
+    } else { check(false, "missing Arabic rows after learning Latin") }
 }
 
 /// Close `engine` (learning reaches the disk), reopen the folder, return the first word for `latin`
@@ -468,6 +515,24 @@ do {   // a joiner's next word attaches: no letter mode
     check(t.client.string.hasPrefix("ال") && !t.client.string.hasPrefix("ال "), "el + yom attaches", "got «\(t.client.string)»")
 }
 
+do {   // A correction can produce the same text as an independent, explicitly picked word.
+    let (t, e, _) = learningTypist()
+    defer { e.close() }
+    t.type("9dim 9dim")
+    if let index = t.composer.list.items.firstIndex(where: { $0.t == "قديم" }) {
+        t.composer.pick(index, client: t.client)
+        place(t, at: 2)
+        t.type("i")
+        t.key(Key.space)
+        t.composer.deactivate(client: t.client)
+        e.flush()
+        let score = e.score(days: 7)
+        check(t.client.string.trimmingCharacters(in: .whitespaces) == "قديم قديم", "same text in two positions")
+        check(score.committed == 2 && score.picked == 1 && score.corrected == 1,
+              "editing the earlier word preserves the later pick", "\(score)")
+    } else { check(false, "missing choice for the second word") }
+}
+
 do {   // route a: reopen with Backspace, edit the Latin, commit another word
     let (t, e, dir) = learningTypist()
     t.type("9dim ")
@@ -482,6 +547,17 @@ do {   // route a: reopen with Backspace, edit the Latin, commit another word
     } else {
         check(false, "route a: قديم in the list for 9diim", "\(t.composer.list.items.map(\.t))")
     }
+}
+
+do {   // the score: a word reopened with Backspace and chosen again is one word
+    let (t, e, _) = learningTypist()
+    t.type("salam ")
+    t.key(Key.delete); t.key(Key.delete)
+    check(t.composer.composing, "precondition: Backspace twice reopens the word")
+    t.key(Key.down); t.key(Key.space)
+    let s = e.score(days: 7)
+    check(s.committed == 1 && s.picked == 1 && s.kept == 0, "a reopened word counts once in the score", "\(s)")
+    e.close()
 }
 
 do {   // route c: reopen, erase, retype with another spelling
@@ -560,6 +636,18 @@ do {   // forget one item, and everything
     e2.close()
 }
 
+do {   // typing ends here: the plain-Space votes still waiting are written (a killed process never closes)
+    let (t, e, dir) = learningTypist()
+    t.type("salam ")
+    let journal = dir.appendingPathComponent("journal.t3j")
+    let size = { ((try? FileManager.default.attributesOfItem(atPath: journal.path))?[.size] as? Int) ?? 0 }
+    e.flush()
+    check(size() == 0, "a plain-Space vote waits while a correction can still follow", "journal: \(size()) bytes")
+    t.composer.deactivate(client: t.client)
+    e.flush()
+    check(size() == 128, "leaving the text field writes the waiting plain-Space vote", "journal: \(size()) bytes")
+}
+
 // MARK: - A learned correction survives a restart of the process
 
 do {
@@ -619,6 +707,19 @@ do {
     check(e.score(days: 7).corrected == 1, "the score counts the correction", "\(e.score(days: 7))")
     let file = root.appendingPathComponent("My writing.kanmli")
     let listing = root.appendingPathComponent("My writing - listing.txt")
+    let notes = root.appendingPathComponent("Sample - listing.txt")
+    let sample = root.appendingPathComponent("Sample.kanmli")
+    try "unrelated notes".write(to: notes, atomically: true, encoding: .utf8)
+    for number in 2...3 {
+        let path = Engine.listingURL(for: sample)
+        check(path.lastPathComponent == "Sample - listing \(number).txt", "save and resave use fresh listings")
+        check(e.saveProfile(to: sample, listing: path, name: "Sample").ok, "save the numbered listing")
+        check((try? String(contentsOf: notes, encoding: .utf8)) == "unrelated notes", "protect the original notes")
+    }
+    let before = try Data(contentsOf: sample)
+    check(!e.saveProfile(to: sample, listing: notes, name: "Changed").ok, "refuse a listing collision in the core")
+    check((try? Data(contentsOf: sample)) == before, "a listing collision leaves the profile unchanged")
+    check((try? String(contentsOf: notes, encoding: .utf8)) == "unrelated notes", "do not truncate the other file")
     let saved = e.saveProfile(to: file, listing: listing, name: "My writing")
     check(saved.ok && saved.chosen >= 1, "Save my writing writes the profile", "\(saved)")
     check(FileManager.default.fileExists(atPath: listing.path), "and the listing next to it")

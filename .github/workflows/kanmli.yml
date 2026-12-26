@@ -1,0 +1,47 @@
+name: Kanmli regression tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kanmli-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Learning, profiles and engine (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch and verify the model
+        shell: bash
+        run: scripts/fetch-model.sh
+      - name: Vendored data and engine
+        working-directory: vendor/type3arabi-1.1.5
+        run: cargo test --release --locked -p t3a-data -p t3a-engine
+      - name: Shared bridge and persistence
+        if: runner.os != 'macOS'
+        working-directory: core
+        run: cargo test --release --locked
+      - name: French and US typing, bridge, and both universal packages
+        if: runner.os == 'macOS'
+        run: |
+          (cd core && rustup target add aarch64-apple-darwin x86_64-apple-darwin)
+          scripts/test.sh
+      - name: Compare Arabic and Darija choices and all dialect scores
+        if: runner.os == 'macOS'
+        run: scripts/check-accuracy.sh

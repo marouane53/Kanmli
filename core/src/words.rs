@@ -5,7 +5,7 @@
 //! correction or a rejection, the person's own or in the base, wins over it.
 //!
 //! File format: UTF-8, tab-separated, lines starting with `#` are notes. The first other line is the
-//! header `latin	arabic	kind	dialects`; then one row per spelling:
+//! header `latin<TAB>arabic<TAB>kind<TAB>dialects`; then one row per spelling:
 //!
 //! - `latin`: the spelling as typed, one word (letters, the digits used for Arabic sounds, `'`).
 //! - `arabic`: the word in Arabic script (letters and harakat). A name or a set phrase of up to three
