@@ -17,7 +17,7 @@
 //!
 //! JSON shapes:
 //! - list: `{"raw":"salam","key":"salam","dialect":"MAG","accepted":true,"sel":0,"items":[{"t":"سلام","k":"Word"},…]}`
-//!   (the raw-Latin candidate is always the last item; `items` is empty when nothing is being typed)
+//!   (RawLatin can be first if learned, otherwise it is last; `items` is empty when nothing is being typed)
 //! - commit: `{"t":"سلام","space":true,"latin":"salam","rank":0,"arabic":true,"kind":"Word"}`
 
 use std::ffi::{c_char, CStr, CString};
@@ -235,13 +235,15 @@ impl Kanmli {
             );
         }
         let latin = list.raw.clone();
-        let top = list.items.first().map(|c| c.text.clone());
-        let raw_index = list.items.len() - 1;
+        // A learned "keep Latin" preference moves RawLatin to the front. Its display text
+        // is not an Arabic word to reject when the user picks another row.
+        let top = list.items.first().filter(|c| c.kind != CandidateKind::RawLatin).map(|c| c.text.clone());
+        let raw_index = list.items.iter().position(|c| c.kind == CandidateKind::RawLatin);
         let (index, engine_how) = match how {
             KANMLI_ENTER => (index, CommitHow::Enter),
             KANMLI_PUNCT => (index, CommitHow::Punctuation),
-            KANMLI_RAW_SPACE => (raw_index, CommitHow::Space),
-            KANMLI_RAW => (raw_index, CommitHow::Enter),
+            KANMLI_RAW_SPACE => (raw_index.unwrap_or(index), CommitHow::Space),
+            KANMLI_RAW => (raw_index.unwrap_or(index), CommitHow::Enter),
             _ => (index, CommitHow::Space),
         };
         let c = self.session.commit(index, engine_how);
@@ -258,7 +260,7 @@ impl Kanmli {
                     self.sent += store.record_confirm(&c.key, &c.shown, rejected);
                 }
                 self.learn_habit(&c.key, &c.shown, rejected);
-            } else {
+            } else if c.kind != CandidateKind::RawLatin {
                 weak = true;
                 self.learner.queue(&c.key, &c.shown);
             }

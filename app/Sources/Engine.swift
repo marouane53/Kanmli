@@ -17,7 +17,8 @@ struct CandidateList: Decodable {
     var items: [Item] = []
 
     var isEmpty: Bool { items.isEmpty }
-    /// Arabic (and number) candidates; the raw-Latin item is always last and kept apart.
+    /// The panel numbers the visible choices. Keep engine indices even when learned Latin is first.
+    var choiceIndices: [Int] { items.indices.filter { !items[$0].isRawLatin } }
     var choices: [Item] { items.filter { !$0.isRawLatin } }
 }
 

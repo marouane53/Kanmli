@@ -164,6 +164,28 @@ fn commit_modes() {
 }
 
 #[test]
+fn a_learned_latin_choice_still_commits_latin_without_scoring_an_arabic_word() {
+    let dir = tempdir("latin-first");
+    let Some(h) = open(Some(&dir)) else { return };
+    type_word(&h, "salam");
+    unsafe { kanmli_commit(h.0, 0, KANMLI_RAW) };
+    drop(h);
+    let h = open(Some(&dir)).unwrap();
+    for how in [KANMLI_RAW, KANMLI_RAW_SPACE, KANMLI_SPACE] {
+        assert_eq!(items(&type_word(&h, "salam"))[0], "salam");
+        let c = s(unsafe { kanmli_commit(h.0, 0, how) });
+        assert_eq!(field(&c, "t"), "salam");
+        assert_eq!(field(&c, "kind"), "RawLatin");
+        assert_eq!(field(&c, "weak"), "false");
+        assert_eq!(field(&c, "space"), if how == KANMLI_RAW { "false" } else { "true" });
+    }
+    unsafe { kanmli_settle(h.0) };
+    let score = s(unsafe { kanmli_score(h.0, 7) });
+    assert_eq!(num(&score, "committed"), 0);
+    assert_eq!(num(&score, "kept"), 0);
+}
+
+#[test]
 fn digits_only_stay_a_number() {
     let Some(h) = open(None) else { return };
     let j = type_word(&h, "2026");

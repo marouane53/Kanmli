@@ -410,6 +410,39 @@ func learningTypist(_ layoutID: String = KeyLayout.frenchPC) -> (Typist, Engine,
     return (Typist(composer: c, layout: c.layout!), e, dir)
 }
 
+do {
+    let (t, e, _) = learningTypist()
+    defer { e.close() }
+    t.type("salam"); t.key(Key.escape); t.key(Key.space)
+    t.type("salam"); t.key(Key.escape)
+    check(t.client.string == "salam salam", "Esc keeps the spelling after Latin moves to first")
+    t.key(Key.space); t.type("salam"); t.key(Key.space, shift: true)
+    check(t.client.string == "salam salam salam ", "Shift+Space keeps learned Latin with one space")
+    t.type("salam")
+    let rows = t.composer.list.choiceIndices
+    check(rows.first == 1 && rows.count > 1, "Latin is separate from numbered rows")
+    if let first = rows.first, let last = rows.last {
+        t.key(Key.up)
+        check(t.composer.selected == last, "Up from Latin selects the last visible choice")
+        t.key(Key.down)
+        check(t.composer.selected == first, "Down wraps to the first visible choice")
+        let word = t.composer.list.items[first].t
+        t.key(18, option: true)
+        check(t.client.string.hasSuffix(word + " "), "Option+1 picks the first displayed word")
+    }
+}
+
+do {
+    let (t, e, _) = learningTypist()
+    defer { e.close() }
+    t.type("salam"); t.key(Key.escape); t.key(Key.space); t.type("salam")
+    if let last = t.composer.list.choiceIndices.last {
+        let word = t.composer.list.items[last].t
+        t.composer.pick(last, client: t.client)
+        check(t.client.string.hasSuffix(word + " "), "clicking the last visible choice still works")
+    } else { check(false, "missing Arabic rows after learning Latin") }
+}
+
 /// Close `engine` (learning reaches the disk), reopen the folder, return the first word for `latin`
 /// and what the folder says it learned.
 func reopenTop(_ engine: Engine, _ dir: URL, _ latin: String) -> (String, [LearnedItem]) {
