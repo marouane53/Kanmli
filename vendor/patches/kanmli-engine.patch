@@ -1491,14 +1491,14 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
 +    /// small score bonus (`WEAK_WEIGHT` of a choice) and are never sticky.
 +    weak: HashMap<(String, String), u32>,
  }
- 
+
 +/// Kanmli: one weak vote counts this much of an explicit choice in `usr`.
 +pub const WEAK_WEIGHT: f32 = 0.25;
 +
  impl MemoryUser {
      pub fn new() -> Self {
          Self::default()
-@@ -94,15 +100,189 @@
+@@ -94,15 +100,194 @@
  impl MemoryUser {
      /// Replay of a journal NEGATIVE record: `word` was rank 1 for `key` and the user navigated
      /// past it. Only the negative evidence is recorded — never a choice (docs/03 §9.3).
@@ -1586,7 +1586,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
 +        v
 +    }
  }
- 
+
 +/// Kanmli: read access for writing profiles and the base layer.
 +impl MemoryUser {
 +    /// True if nothing was learned.
@@ -1618,7 +1618,12 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
 +            .choices
 +            .iter()
 +            .filter(|(_, l)| !l.is_empty())
-+            .map(|(k, l)| (k.clone(), l.iter().map(|c| (c.word.clone(), c.count)).collect()))
++            .map(|(k, l)| {
++                (
++                    k.clone(),
++                    l.iter().map(|c| (c.word.clone(), c.count)).collect(),
++                )
++            })
 +            .collect();
 +        v.sort();
 +        v
@@ -1688,7 +1693,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
  impl UserScorer for MemoryUser {
      fn usr(&self, key: &str, word: &str) -> f32 {
          // `word` is a base form; choices may carry marks (شكراً and شكرا both count for شكرا).
-@@ -112,6 +292,11 @@
+@@ -112,6 +297,11 @@
                  .map(|c| c.count)
                  .sum::<u32>()
          }) as f32;
@@ -1700,24 +1705,62 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
          let cw = *self.words.get(word).unwrap_or(&0) as f32;
          let n = *self
              .neg
-@@ -146,6 +331,8 @@
+@@ -146,6 +336,8 @@
  // the unmerged tail). Either way nothing is applied twice or lost, even if compaction is interrupted.
- 
+
  pub const SNAPSHOT_MAGIC: u32 = 0x5433_5501;
 +/// Kanmli: v2 adds, after the words section, `n_weak u32, per entry: key, word, count u32`.
 +pub const SNAPSHOT_MAGIC_V2: u32 = 0x5433_5502;
- 
+
  /// FNV-1a 64 (snapshot checksum and journal prefix identity).
  pub fn fnv64(bytes: &[u8]) -> u64 {
-@@ -228,12 +415,15 @@
-             .retain(|_, l| l.iter().map(|c| c.last).max().unwrap_or(0) >= cutoff);
-         let keys: std::collections::HashSet<String> = self.choices.keys().cloned().collect();
-         self.neg.retain(|(k, _), _| keys.contains(k));
-+        if self.weak.len() > max_keys {
-+            self.weak.retain(|(k, _), _| keys.contains(k));
+@@ -212,28 +404,40 @@
+ }
+
+ impl MemoryUser {
+-    /// Keep the `max_keys` most recently used keys (docs/03 §9.4 cap, LRU by last use).
++    /// Keep the most recent explicit keys and bound each kind of vote (docs/03 §9.4).
+     pub fn evict(&mut self, max_keys: usize) {
+-        if self.choices.len() <= max_keys {
++        // Plain Space votes and rejections can exist without any explicit choice. Keep
++        // the strongest votes, with a stable key/word tie-break at the boundary.
++        fn trim_votes(votes: &mut HashMap<(String, String), u32>, cap: usize) {
++            if votes.len() > cap {
++                let mut ranked: Vec<_> = votes.drain().collect();
++                ranked.sort_unstable_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
++                votes.extend(ranked.into_iter().take(cap));
++            }
 +        }
++        if max_keys == 0 {
++            *self = Self::new();
+             return;
+         }
+-        let mut lasts: Vec<u64> = self
+-            .choices
+-            .values()
+-            .map(|l| l.iter().map(|c| c.last).max().unwrap_or(0))
+-            .collect();
+-        lasts.sort_unstable_by(|a, b| b.cmp(a));
+-        let cutoff = lasts[max_keys - 1];
+-        self.choices
+-            .retain(|_, l| l.iter().map(|c| c.last).max().unwrap_or(0) >= cutoff);
+-        let keys: std::collections::HashSet<String> = self.choices.keys().cloned().collect();
+-        self.neg.retain(|(k, _), _| keys.contains(k));
++        if self.choices.len() > max_keys {
++            let mut ranked: Vec<_> = self.choices.drain().collect();
++            let last = |list: &[Choice]| list.iter().map(|c| c.last).max().unwrap_or(0);
++            ranked.sort_unstable_by(|(a, x), (b, y)| last(y).cmp(&last(x)).then_with(|| a.cmp(b)));
++            self.choices.extend(ranked.into_iter().take(max_keys));
++            self.words.clear();
++            for choice in self.choices.values().flatten() {
++                let n = self.words.entry(strip_marks(&choice.word)).or_default();
++                *n = n.saturating_add(choice.count);
++            }
++        }
++        trim_votes(&mut self.weak, max_keys);
++        trim_votes(&mut self.neg, max_keys);
      }
- 
+
      /// Serialize the model (docs/03 §9.4 snapshot).
      pub fn encode_snapshot(&self, mark: SnapshotMark) -> Vec<u8> {
          let mut out = Vec::new();
@@ -1726,10 +1769,10 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
          out.extend_from_slice(&mark.consumed.to_le_bytes());
          out.extend_from_slice(&mark.prefix_hash.to_le_bytes());
          out.extend_from_slice(&self.clock.to_le_bytes());
-@@ -291,6 +481,21 @@
+@@ -291,6 +495,21 @@
          out.extend_from_slice(&n.to_le_bytes());
          out.extend_from_slice(&body);
- 
+
 +        let mut weak: Vec<(&(String, String), &u32)> = self.weak.iter().collect();
 +        weak.sort();
 +        let mut body = Vec::new();
@@ -1748,7 +1791,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
          let sum = fnv64(&out);
          out.extend_from_slice(&sum.to_le_bytes());
          out
-@@ -308,7 +513,8 @@
+@@ -308,7 +527,8 @@
              return None;
          }
          let mut r = Reader { b: data, at: 0 };
@@ -1758,7 +1801,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
              return None;
          }
          let mark = SnapshotMark {
-@@ -339,6 +545,13 @@
+@@ -339,6 +559,13 @@
              let w = r.str()?;
              u.words.insert(w, r.u32()?);
          }
@@ -1771,8 +1814,8 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
 +        }
          (r.at == data.len()).then_some((u, mark))
      }
- 
-@@ -346,7 +559,7 @@
+
+@@ -346,7 +573,7 @@
      /// in the order they were last used (so the most recent choice per key stays first), each
      /// repeated `count` times up to `max_repeat`, then the negative evidence.
      pub fn to_records(&self, ts: u32, max_repeat: u32) -> Vec<crate::journal::JournalRecord> {
@@ -1781,7 +1824,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
          let mut picks: Vec<(u64, &str, &Choice)> = self
              .choices
              .iter()
-@@ -356,7 +569,7 @@
+@@ -356,7 +583,7 @@
          let mut out = Vec::new();
          for (_, key, c) in picks {
              for _ in 0..c.count.clamp(1, max_repeat) {
@@ -1790,7 +1833,7 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
                      out.push(r);
                  }
              }
-@@ -370,6 +583,15 @@
+@@ -370,6 +597,15 @@
                  }
              }
          }
@@ -1806,10 +1849,45 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
          out
      }
  }
-@@ -446,7 +668,51 @@
+@@ -432,6 +668,34 @@
+         bad[20] ^= 1;
+         assert!(MemoryUser::decode_snapshot(&bad).is_none());
+         assert!(MemoryUser::decode_snapshot(&bytes[..bytes.len() - 1]).is_none());
++    }
++
++    #[test]
++    fn eviction_keeps_tied_votes_up_to_the_limit_in_either_insertion_order() {
++        for keys in [["a", "b", "c", "d"], ["d", "c", "b", "a"]] {
++            let mut u = MemoryUser::new();
++            for key in keys {
++                u.record_weak(key, "yes");
++                u.record_negative(key, "no");
++            }
++            u.record_weak("d", "yes");
++            u.record_negative("d", "no");
++            u.evict(3);
++            assert_eq!((u.weak.len(), u.neg.len()), (3, 3));
++            for (key, count) in [("a", 1), ("b", 1), ("c", 0), ("d", 2)] {
++                assert_eq!(
++                    u.weak
++                        .get(&(key.into(), "yes".into()))
++                        .copied()
++                        .unwrap_or(0),
++                    count
++                );
++                assert_eq!(u.negative_count(key, "no"), count);
++            }
++            u.record("chosen", "yes", 0, false, None);
++            u.evict(0);
++            assert!(u.is_empty() && u.words.is_empty());
++        }
+     }
+
+     #[test]
+@@ -446,7 +710,80 @@
          assert!(u.sticky("k1").is_none());
      }
- 
+
 +    /// Kanmli: personal learning wins over the base, key by key; elsewhere the base applies.
      #[test]
 +    fn layered_base_under_personal() {
@@ -1817,25 +1895,35 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
 +        base.record("9dim", "قديم", 0, false, None); // U+0642 U+062F U+064A U+0645
 +        base.record("bard", "بارد", 0, false, None); // U+0628 U+0627 U+0631 U+062F
 +        let mut personal = MemoryUser::new();
-+        let l = Layered { layers: &[&personal, &base] };
++        let l = Layered {
++            layers: &[&personal, &base],
++        };
 +        assert_eq!(l.sticky("9dim").as_deref(), Some("قديم"));
 +        assert!(l.usr("9dim", "قديم") > 0.0);
 +        // A weak vote does not override the base.
 +        personal.record_weak("9dim", "قديم");
-+        let l = Layered { layers: &[&personal, &base] };
++        let l = Layered {
++            layers: &[&personal, &base],
++        };
 +        assert_eq!(l.sticky("9dim").as_deref(), Some("قديم"));
 +        // A personal choice does, and the base no longer adds to that key.
 +        personal.record("9dim", "قدم", 1, true, Some("قديم")); // U+0642 U+062F U+0645
-+        let l = Layered { layers: &[&personal, &base] };
++        let l = Layered {
++            layers: &[&personal, &base],
++        };
 +        assert_eq!(l.sticky("9dim").as_deref(), Some("قدم"));
 +        assert_eq!(l.usr("9dim", "قديم"), personal.usr("9dim", "قديم"));
 +        // Rejecting the base's word without choosing another removes it from first place.
 +        personal.record_negative("bard", "بارد");
-+        let l = Layered { layers: &[&personal, &base] };
++        let l = Layered {
++            layers: &[&personal, &base],
++        };
 +        assert_eq!(l.sticky("bard"), None);
 +        // Forgetting the personal choice brings the base back.
 +        personal.forget("9dim", "قدم");
-+        let l = Layered { layers: &[&personal, &base] };
++        let l = Layered {
++            layers: &[&personal, &base],
++        };
 +        assert_eq!(l.sticky("9dim").as_deref(), Some("قديم"));
 +
 +        // Kanmli: a third layer (default words) applies only where neither layer above decided.
@@ -1843,22 +1931,41 @@ diff -ruN -x target -x .DS_Store a/crates/t3a-engine/src/user.rs b/crates/t3a-en
 +        words.record("9dim", "قدم", 0, false, None); // U+0642 U+062F U+0645
 +        words.record("lila", "ليلة", 0, false, None); // U+0644 U+064A U+0644 U+0629
 +        words.record("bard", "برد", 0, false, None); // U+0628 U+0631 U+062F
-+        let l = Layered { layers: &[&personal, &base, &words] };
++        let l = Layered {
++            layers: &[&personal, &base, &words],
++        };
 +        assert_eq!(l.sticky("lila").as_deref(), Some("ليلة"));
 +        assert!(l.usr("lila", "ليلة") > 0.0);
-+        assert_eq!(l.sticky("9dim").as_deref(), Some("قديم"), "the base wins over the default words");
-+        assert_eq!(l.usr("9dim", "قدم"), personal.usr("9dim", "قدم") + base.usr("9dim", "قدم"));
-+        assert_eq!(l.sticky("bard"), None, "the personal rejection still decides bard");
++        assert_eq!(
++            l.sticky("9dim").as_deref(),
++            Some("قديم"),
++            "the base wins over the default words"
++        );
++        assert_eq!(
++            l.usr("9dim", "قدم"),
++            personal.usr("9dim", "قدم") + base.usr("9dim", "قدم")
++        );
++        assert_eq!(
++            l.sticky("bard"),
++            None,
++            "the personal rejection still decides bard"
++        );
 +        personal.record_negative("lila", "ليلة");
-+        let l = Layered { layers: &[&personal, &base, &words] };
-+        assert_eq!(l.sticky("lila"), None, "a rejected default word is not put first");
++        let l = Layered {
++            layers: &[&personal, &base, &words],
++        };
++        assert_eq!(
++            l.sticky("lila"),
++            None,
++            "a rejected default word is not put first"
++        );
 +    }
 +
 +    #[test]
      fn records_replay_to_the_same_choices() {
          let mut u = MemoryUser::new();
          u.record("ahlan", "أهلا", 0, false, None); // U+0623 U+0647 U+0644 U+0627
-@@ -455,7 +721,9 @@
+@@ -455,7 +792,9 @@
          for r in u.to_records(0, 16) {
              let (l, a) = (r.latin_str().unwrap(), r.arabic_str().unwrap());
              match r.kind {

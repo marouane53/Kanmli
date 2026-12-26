@@ -216,7 +216,12 @@ impl MemoryUser {
             .choices
             .iter()
             .filter(|(_, l)| !l.is_empty())
-            .map(|(k, l)| (k.clone(), l.iter().map(|c| (c.word.clone(), c.count)).collect()))
+            .map(|(k, l)| {
+                (
+                    k.clone(),
+                    l.iter().map(|c| (c.word.clone(), c.count)).collect(),
+                )
+            })
             .collect();
         v.sort();
         v
@@ -399,25 +404,34 @@ impl Reader<'_> {
 }
 
 impl MemoryUser {
-    /// Keep the `max_keys` most recently used keys (docs/03 §9.4 cap, LRU by last use).
+    /// Keep the most recent explicit keys and bound each kind of vote (docs/03 §9.4).
     pub fn evict(&mut self, max_keys: usize) {
-        if self.choices.len() <= max_keys {
+        // Plain Space votes and rejections can exist without any explicit choice. Keep
+        // the strongest votes, with a stable key/word tie-break at the boundary.
+        fn trim_votes(votes: &mut HashMap<(String, String), u32>, cap: usize) {
+            if votes.len() > cap {
+                let mut ranked: Vec<_> = votes.drain().collect();
+                ranked.sort_unstable_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
+                votes.extend(ranked.into_iter().take(cap));
+            }
+        }
+        if max_keys == 0 {
+            *self = Self::new();
             return;
         }
-        let mut lasts: Vec<u64> = self
-            .choices
-            .values()
-            .map(|l| l.iter().map(|c| c.last).max().unwrap_or(0))
-            .collect();
-        lasts.sort_unstable_by(|a, b| b.cmp(a));
-        let cutoff = lasts[max_keys - 1];
-        self.choices
-            .retain(|_, l| l.iter().map(|c| c.last).max().unwrap_or(0) >= cutoff);
-        let keys: std::collections::HashSet<String> = self.choices.keys().cloned().collect();
-        self.neg.retain(|(k, _), _| keys.contains(k));
-        if self.weak.len() > max_keys {
-            self.weak.retain(|(k, _), _| keys.contains(k));
+        if self.choices.len() > max_keys {
+            let mut ranked: Vec<_> = self.choices.drain().collect();
+            let last = |list: &[Choice]| list.iter().map(|c| c.last).max().unwrap_or(0);
+            ranked.sort_unstable_by(|(a, x), (b, y)| last(y).cmp(&last(x)).then_with(|| a.cmp(b)));
+            self.choices.extend(ranked.into_iter().take(max_keys));
+            self.words.clear();
+            for choice in self.choices.values().flatten() {
+                let n = self.words.entry(strip_marks(&choice.word)).or_default();
+                *n = n.saturating_add(choice.count);
+            }
         }
+        trim_votes(&mut self.weak, max_keys);
+        trim_votes(&mut self.neg, max_keys);
     }
 
     /// Serialize the model (docs/03 §9.4 snapshot).
@@ -657,6 +671,34 @@ mod tests {
     }
 
     #[test]
+    fn eviction_keeps_tied_votes_up_to_the_limit_in_either_insertion_order() {
+        for keys in [["a", "b", "c", "d"], ["d", "c", "b", "a"]] {
+            let mut u = MemoryUser::new();
+            for key in keys {
+                u.record_weak(key, "yes");
+                u.record_negative(key, "no");
+            }
+            u.record_weak("d", "yes");
+            u.record_negative("d", "no");
+            u.evict(3);
+            assert_eq!((u.weak.len(), u.neg.len()), (3, 3));
+            for (key, count) in [("a", 1), ("b", 1), ("c", 0), ("d", 2)] {
+                assert_eq!(
+                    u.weak
+                        .get(&(key.into(), "yes".into()))
+                        .copied()
+                        .unwrap_or(0),
+                    count
+                );
+                assert_eq!(u.negative_count(key, "no"), count);
+            }
+            u.record("chosen", "yes", 0, false, None);
+            u.evict(0);
+            assert!(u.is_empty() && u.words.is_empty());
+        }
+    }
+
+    #[test]
     fn evict_keeps_the_most_recent_keys() {
         let mut u = MemoryUser::new();
         for i in 0..10 {
@@ -675,25 +717,35 @@ mod tests {
         base.record("9dim", "قديم", 0, false, None); // U+0642 U+062F U+064A U+0645
         base.record("bard", "بارد", 0, false, None); // U+0628 U+0627 U+0631 U+062F
         let mut personal = MemoryUser::new();
-        let l = Layered { layers: &[&personal, &base] };
+        let l = Layered {
+            layers: &[&personal, &base],
+        };
         assert_eq!(l.sticky("9dim").as_deref(), Some("قديم"));
         assert!(l.usr("9dim", "قديم") > 0.0);
         // A weak vote does not override the base.
         personal.record_weak("9dim", "قديم");
-        let l = Layered { layers: &[&personal, &base] };
+        let l = Layered {
+            layers: &[&personal, &base],
+        };
         assert_eq!(l.sticky("9dim").as_deref(), Some("قديم"));
         // A personal choice does, and the base no longer adds to that key.
         personal.record("9dim", "قدم", 1, true, Some("قديم")); // U+0642 U+062F U+0645
-        let l = Layered { layers: &[&personal, &base] };
+        let l = Layered {
+            layers: &[&personal, &base],
+        };
         assert_eq!(l.sticky("9dim").as_deref(), Some("قدم"));
         assert_eq!(l.usr("9dim", "قديم"), personal.usr("9dim", "قديم"));
         // Rejecting the base's word without choosing another removes it from first place.
         personal.record_negative("bard", "بارد");
-        let l = Layered { layers: &[&personal, &base] };
+        let l = Layered {
+            layers: &[&personal, &base],
+        };
         assert_eq!(l.sticky("bard"), None);
         // Forgetting the personal choice brings the base back.
         personal.forget("9dim", "قدم");
-        let l = Layered { layers: &[&personal, &base] };
+        let l = Layered {
+            layers: &[&personal, &base],
+        };
         assert_eq!(l.sticky("9dim").as_deref(), Some("قديم"));
 
         // Kanmli: a third layer (default words) applies only where neither layer above decided.
@@ -701,15 +753,34 @@ mod tests {
         words.record("9dim", "قدم", 0, false, None); // U+0642 U+062F U+0645
         words.record("lila", "ليلة", 0, false, None); // U+0644 U+064A U+0644 U+0629
         words.record("bard", "برد", 0, false, None); // U+0628 U+0631 U+062F
-        let l = Layered { layers: &[&personal, &base, &words] };
+        let l = Layered {
+            layers: &[&personal, &base, &words],
+        };
         assert_eq!(l.sticky("lila").as_deref(), Some("ليلة"));
         assert!(l.usr("lila", "ليلة") > 0.0);
-        assert_eq!(l.sticky("9dim").as_deref(), Some("قديم"), "the base wins over the default words");
-        assert_eq!(l.usr("9dim", "قدم"), personal.usr("9dim", "قدم") + base.usr("9dim", "قدم"));
-        assert_eq!(l.sticky("bard"), None, "the personal rejection still decides bard");
+        assert_eq!(
+            l.sticky("9dim").as_deref(),
+            Some("قديم"),
+            "the base wins over the default words"
+        );
+        assert_eq!(
+            l.usr("9dim", "قدم"),
+            personal.usr("9dim", "قدم") + base.usr("9dim", "قدم")
+        );
+        assert_eq!(
+            l.sticky("bard"),
+            None,
+            "the personal rejection still decides bard"
+        );
         personal.record_negative("lila", "ليلة");
-        let l = Layered { layers: &[&personal, &base, &words] };
-        assert_eq!(l.sticky("lila"), None, "a rejected default word is not put first");
+        let l = Layered {
+            layers: &[&personal, &base, &words],
+        };
+        assert_eq!(
+            l.sticky("lila"),
+            None,
+            "a rejected default word is not put first"
+        );
     }
 
     #[test]
