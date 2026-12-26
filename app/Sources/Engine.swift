@@ -376,6 +376,19 @@ final class Engine {
         return url.path.withCString { decode(kanmli_check_profile(kn, $0), Self.failed("unreadable")) }
     }
 
+    /// The save panel only approves replacing the profile, never its companion listing.
+    static func listingURL(for profile: URL) -> URL {
+        let folder = profile.deletingLastPathComponent()
+        let stem = profile.deletingPathExtension().lastPathComponent
+        var n = 1
+        while true {
+            let suffix = n == 1 ? "" : " \(n)"
+            let candidate = folder.appendingPathComponent("\(stem) - listing\(suffix).txt")
+            if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+            n += 1
+        }
+    }
+
     /// Save how you write (the base with your own learning over it) and a listing to read before sharing.
     func saveProfile(to url: URL, listing: URL?, name: String) -> ProfileResult {
         guard let kn else { return Self.failed(loadError ?? "not ready") }

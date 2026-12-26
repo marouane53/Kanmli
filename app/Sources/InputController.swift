@@ -244,7 +244,7 @@ final class KanmliInputController: IMKInputController {
         panel.directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let stem = url.deletingPathExtension().lastPathComponent
-        let listing = url.deletingLastPathComponent().appendingPathComponent("\(stem) - listing.txt")
+        let listing = Engine.listingURL(for: url)
         let r = Engine.shared.saveProfile(to: url, listing: listing, name: stem)
         guard r.ok else {
             _ = alert("Not saved", r.error.isEmpty ? "The file could not be written." : r.error.prefix(1).uppercased() + r.error.dropFirst() + ".")

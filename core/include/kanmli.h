@@ -44,6 +44,7 @@ void kanmli_set_utc_offset(Kanmli *kn, int32_t seconds_east);
 void kanmli_set_bundled_base(Kanmli *kn, const char *path);
 const char *kanmli_base_info(Kanmli *kn);
 const char *kanmli_check_profile(Kanmli *kn, const char *path);
+// The optional listing is created exclusively. An existing listing fails the save before the profile changes.
 const char *kanmli_save_profile(Kanmli *kn, const char *path, const char *listing_path, const char *name);
 const char *kanmli_use_as_base(Kanmli *kn);
 const char *kanmli_load_profile(Kanmli *kn, const char *path, bool as_base);

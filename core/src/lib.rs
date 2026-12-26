@@ -21,6 +21,7 @@
 //! - commit: `{"t":"سلام","space":true,"latin":"salam","rank":0,"arabic":true,"kind":"Word"}`
 
 use std::ffi::{c_char, CStr, CString};
+use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -538,9 +539,16 @@ fn io_err(msg: &str) -> std::io::Error {
 
 /// Write `text` to `path` through a temporary file in the same folder.
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp-kanmli");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    // Never truncate another file, including an existing scratch file with the same stem.
+    let tmp = path.with_extension(format!("tmp-kanmli-{}", std::process::id()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(text.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Writing profiles and the base layer (see `profile.rs`).
@@ -667,10 +675,23 @@ impl Kanmli {
         if p.is_empty() {
             return Err(io_err("nothing learned yet that differs from Kanmli's own suggestions"));
         }
-        write_atomic(path, &p.write())?;
+        let text = p.write();
         if let Some(l) = listing {
-            let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("the profile");
-            std::fs::write(l, p.listing(&Profile::note_for_owner(file), &|w| self.in_dictionary(w)))?;
+            if l == path {
+                return Err(io_err("choose different files for the profile and its listing"));
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("the profile");
+            let contents = p.listing(&Profile::note_for_owner(name), &|w| self.in_dictionary(w));
+            // Check at creation too. A file may have appeared after the save panel closed.
+            let mut file = std::fs::File::create_new(l)?;
+            let result = file.write_all(contents.as_bytes()).and_then(|_| file.sync_all());
+            drop(file);
+            if let Err(err) = result.and_then(|_| write_atomic(path, &text)) {
+                let _ = std::fs::remove_file(l);
+                return Err(err);
+            }
+        } else {
+            write_atomic(path, &text)?;
         }
         Ok(p)
     }
