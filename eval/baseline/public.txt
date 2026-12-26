@@ -1,0 +1,8 @@
+| list | dialect | n | first choice | in first 3 |
+|---|---|---|---|---|
+| darija-182 | darija | 182 | 95.1% (173) | 98.9% (180) |
+| darija-182 | standard | 182 | 74.7% (136) | 95.6% (174) |
+| standard-arabic-59 | darija | 59 | 86.4% (51) | 96.6% (57) |
+| standard-arabic-59 | standard | 59 | 91.5% (54) | 98.3% (58) |
+| darija-dev-60 | darija | 60 | 88.3% (53) | 98.3% (59) |
+| darija-dev-60 | standard | 60 | 66.7% (40) | 93.3% (56) |
