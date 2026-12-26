@@ -32,7 +32,7 @@ Non-commercial use only: Kanmli with this model may not be sold.
 All changes are in one patch, `patches/kanmli-engine.patch` (a unified diff against the unmodified
 1.1.5 tree, `a/` = upstream, `b/` = this folder). Apply it to a fresh upstream copy with
 `patch -p1 < ../patches/kanmli-engine.patch` from inside the upstream tree. Upstream's own engine tests
-still pass (`cargo test -p t3a-engine -p t3a-data` in `type3arabi-1.1.5`: 94 passed, including 2 new for
+still pass (`cargo test -p t3a-engine -p t3a-data` in `type3arabi-1.1.5`: 98 passed, including 2 new for
 `align.rs` and 2 for the learned layers). Measurements for each step: `../results/accuracy.md`.
 
 1. **Rule overrides** (`data/seed/overrides.tsv`, new; `seed.rs` `with_overrides` / `apply_overrides` /
@@ -98,3 +98,12 @@ still pass (`cargo test -p t3a-engine -p t3a-data` in `type3arabi-1.1.5`: 94 pas
    above rejected it. With two layers this is exactly item 6. Kept in memory only, like the base. Read access for profiles: `is_empty`, `has_choice`, `has_explicit`, `negative_count`,
    `choices_by_key`, `negatives`, `weak_votes`. (Upstream declares `user_half_life_days = 90` in
    `params.rs` but no code applies it: nothing learned decays, personal or base.)
+
+8. **Writing and resetting learning** (`store.rs`). Flush waits for the background writer to
+   confirm earlier records and reports write errors. A reset persists a wipe marker before
+   compacting the active files. Other handles can refresh when a field activates or the recent
+   list opens. The bridge checks the result before backing up or exporting.
+9. **Compaction limits** (`user.rs`). Explicit choices keep their recency order. Weak votes and
+   rejections each retain the strongest entries up to their cap, with stable ties.
+10. **Workspace maintenance**. The vendored lockfile uses `serde_core` and `serde_derive` 1.0.230.
+    The Mac bridge uses its own lockfile. The patch includes Rust formatting and lint corrections.
