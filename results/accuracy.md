@@ -16,7 +16,7 @@ Dialects: **Darija** = 0.80 Maghrebi + 0.15 standard Arabic (+ 0.0125 each other
 |---|---|---|---|
 | `eval/lists/darija-182.tsv` | 182 | everyday Moroccan Darija words | tuning and measuring |
 | `eval/lists/standard-arabic-59.tsv` | 59 | everyday standard Arabic words | tuning and measuring |
-| `eval/lists/darija-dev-60.tsv` | 60 | Darija words written for tuning: long vowels, short `e`, words that start with ل, article words | tuning |
+| `eval/lists/darija-dev-60.tsv` | 60 | Darija words written for tuning: long vowels, short `e`, words that start with ل, article words (11 spellings overlap `darija-182.tsv`) | tuning |
 | two held-out lists (Darija, standard Arabic) | | kept out of the repository so that they stay unseen while the engine is tuned | measuring only |
 
 Nothing from a list was copied into rules, phrases or shortcuts: the engine changes below are spelling
@@ -33,8 +33,10 @@ Arabic); without the list, 2 of them did.
 | darija-182 | 95.1% / 98.9% (same) | 74.7% / 95.6% (`tanja` طنجة now 3rd) |
 | standard-arabic-59 | 86.4% / 96.6% (same) | 91.5% / 98.3% (same) |
 | darija-dev-60 | 88.3% / 98.3% (was 83.3%: `b3id`, `khawi`, `wlad` are listed) | 66.7% / 93.3% (same) |
-| held-out Darija (104) | 85.6% / 96.2% (was 97.1%: `ddraham` now gives دراهم 3rd instead of الدراهم) | 65.4% / 87.5% (same) |
+| held-out Darija (104) | 85.6% / 96.2% (was 87.5%: `ddraham` now gives دراهم 3rd instead of الدراهم) ¹ | 65.4% / 87.5% (same) |
 | held-out standard Arabic (55) | 76.4% / 94.5% (same) | 85.5% / 98.2% (same) |
+
+¹ Verify the exact pre-0.4.1 held-out baseline locally: the held-out list is not in this repository (the earlier note read "was 97.1%").
 
 A listed word also gets a small lift under other spellings (the list is recorded like a learned
 choice), which is what moved `tanja` up and `ddraham`'s article form down.
@@ -64,11 +66,11 @@ upstream used while building its engine, so they flatter it; and they are few. `
 | Gulf, in Gulf | 18 | 94.4% / 100% | 94.4% / 100% |
 | Iraqi, in Iraqi | 7 | 85.7% / 85.7% | 85.7% / 85.7% |
 | Maghrebi, in Darija | 20 | 80.0% / 95.0% | 90.0% / 100% |
-| standard Arabic, in Standard Arabic | 20 | 80.0% / 100% | 90.0% / 95.0% |
+| standard Arabic, in Standard Arabic | 20 | 80.0% / 100% | 90.0% / 95.0% (−5.0% in first 3) |
 
-Kanmli's general changes (below) cost these dialects nothing on these rows. The Egyptian gain comes from
-the dialect-distinct prior (step 4): with it off (`--params "distinct_bonus = 0"`) Egyptian is back at
-75.6% / 95.1%.
+Kanmli's general changes (below) cost these dialects nothing on these rows except one MSA row in
+the first 3 (`95.0%` vs `100%`). The Egyptian gain comes from the dialect-distinct prior (step 4):
+with it off (`--params "distinct_bonus = 0"`) Egyptian is back at 75.6% / 95.1%.
 
 The 200 rows marked for every dialect, first choice / first three: Darija 81.5% / 96.5%, Standard
 Arabic 82.5% / 95.5%, Egyptian 88.0% / 97.0%, Levantine 86.5% / 97.5%, Gulf 88.5% / 97.5%, Iraqi 85.0% /

@@ -1,5 +1,7 @@
 # Darija development list: 60 everyday words written for tuning (long vowels, short e, words that
-# start with ل, article words). Not taken from the other lists. Used for tuning with darija-182.tsv.
+# start with ل, article words). Not taken from the other lists, though 11 spellings also appear in
+# darija-182.tsv (bent, chreb, kbir, khobz, kteb, lbab, lyoum, mdina, sghir, weld, zwin). Kept at
+# 60 rows for comparability with earlier releases. Used for tuning with darija-182.tsv.
 latin	expected	note
 bared	بارد	long a
 9dim	قديم	long i
