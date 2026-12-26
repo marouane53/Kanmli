@@ -515,6 +515,24 @@ do {   // a joiner's next word attaches: no letter mode
     check(t.client.string.hasPrefix("ال") && !t.client.string.hasPrefix("ال "), "el + yom attaches", "got «\(t.client.string)»")
 }
 
+do {   // A correction can produce the same text as an independent, explicitly picked word.
+    let (t, e, _) = learningTypist()
+    defer { e.close() }
+    t.type("9dim 9dim")
+    if let index = t.composer.list.items.firstIndex(where: { $0.t == "قديم" }) {
+        t.composer.pick(index, client: t.client)
+        place(t, at: 2)
+        t.type("i")
+        t.key(Key.space)
+        t.composer.deactivate(client: t.client)
+        e.flush()
+        let score = e.score(days: 7)
+        check(t.client.string.trimmingCharacters(in: .whitespaces) == "قديم قديم", "same text in two positions")
+        check(score.committed == 2 && score.picked == 1 && score.corrected == 1,
+              "editing the earlier word preserves the later pick", "\(score)")
+    } else { check(false, "missing choice for the second word") }
+}
+
 do {   // route a: reopen with Backspace, edit the Latin, commit another word
     let (t, e, dir) = learningTypist()
     t.type("9dim ")
