@@ -39,10 +39,15 @@ expect() {   # what, expected, got
   if [ "$2" = "$3" ]; then echo "ok: $1"; else echo "FAIL: $1:"; echo "$3"; exit 1; fi
 }
 
+P=""
+C=""
+cleanup() { rm -rf ${P:+"$P"} ${C:+"$C"}; }
+trap cleanup EXIT
+
 echo "== the public release, started with an empty user folder"
 P="$BUILD/test-package"
 rm -rf "$P"
-mkdir -p "$P/home"
+mkdir -p -m 700 "$P/home"
 if ! "$ROOT/scripts/package.sh" --out "$P/dist" >"$P/package.log" 2>&1; then
   cat "$P/package.log"; echo "FAIL: scripts/package.sh"; exit 1
 fi
@@ -58,7 +63,7 @@ expect "the public release has no base ($(lipo -archs "$D/Kanmli.app/Contents/Ma
 
 echo "== a copy with a writing profile as its base, started with an empty user folder"
 rm -rf "$P/home" "$P/dist"
-mkdir -p "$P/home"
+mkdir -p -m 700 "$P/home"
 printf 'Kanmli writing profile\t1\nname\tTest\n9dim\tقديم\tchosen\t1\nblablaz\tبلابلاز\tchosen\t1\n' > "$P/test.kanmli"
 if ! "$ROOT/scripts/package.sh" "$P/test.kanmli" --out "$P/dist" >"$P/package.log" 2>&1; then
   cat "$P/package.log"; echo "FAIL: scripts/package.sh PROFILE"; exit 1
@@ -72,22 +77,27 @@ expect "the base's words come first in a fresh install" "$(printf 'base\tbundled
 OUT="$(KANMLI_HOME="$P/home" "$D/Kanmli.app/Contents/MacOS/Kanmli" --top --dialect standard blablaz | tail -1)"
 expect "and in standard Arabic" "$(printf 'blablaz\tبلابلاز')" "$OUT"
 rm -rf "$P"
+P=""
 
-echo "== this Mac's learned words, loaded by this build (copies; counts only)"
-C="$BUILD/test-journal"
-rm -rf "$C"
-mkdir -p "$C"
-OWN="$HOME/Library/Application Support/Kanmli/user"
-if [ -f "$OWN/journal.t3j" ] || [ -f "$OWN/snapshot.t3u" ]; then
-  echo "-- Kanmli's own folder"
-  cp -R "$OWN" "$C/own"
-  "$TOOL" journal-check "$C/own" --model "$MODEL"
+echo "== this Mac's learned words, loaded by this build (counts only)"
+if [ "${KANMLI_CHECK_USER_DATA:-0}" = "1" ]; then
+  C="$(mktemp -d "$BUILD/test-journal.XXXXXX")"
+  chmod 700 "$C"
+  OWN="$HOME/Library/Application Support/Kanmli/user"
+  if [ -f "$OWN/journal.t3j" ] || [ -f "$OWN/snapshot.t3u" ]; then
+    echo "-- Kanmli's own folder"
+    cp -R "$OWN" "$C/own"
+    "$TOOL" journal-check "$C/own" --model "$MODEL"
+  fi
+  # The folder of a build from before 0.4, copied the way a first start copies it.
+  while IFS= read -r line; do
+    echo "${line//"$C/"/}"
+  done < <(KANMLI_HOME="$C/migrated" "$BUILD/Kanmli.app/Contents/MacOS/Kanmli" --migrate)
+  if [ -d "$C/migrated/user" ]; then
+    echo "-- the earlier build's folder, as Kanmli copies it"
+    "$TOOL" journal-check "$C/migrated/user" --model "$MODEL"
+  fi
+  [ -d "$C/own" ] || [ -d "$C/migrated/user" ] || echo "skipped: no learned words on this Mac"
+else
+  echo "skipped: set KANMLI_CHECK_USER_DATA=1 to check a copy of this Mac's learned words"
 fi
-# The folder of a build from before 0.4, copied the way a first start copies it.
-KANMLI_HOME="$C/migrated" "$BUILD/Kanmli.app/Contents/MacOS/Kanmli" --migrate | sed "s#$C/##"
-if [ -d "$C/migrated/user" ]; then
-  echo "-- the earlier build's folder, as Kanmli copies it"
-  "$TOOL" journal-check "$C/migrated/user" --model "$MODEL"
-fi
-[ -d "$C/own" ] || [ -d "$C/migrated/user" ] || echo "skipped: no learned words on this Mac"
-rm -rf "$C"

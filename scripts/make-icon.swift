@@ -22,11 +22,16 @@ func render(_ px: CGFloat) -> NSBitmapImageRep {
 }
 
 let out = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "MenuIcon.tiff"
+guard out.hasSuffix(".tiff") else {
+    fputs("error: output path must end in .tiff (got \(out))\n", stderr)
+    exit(1)
+}
 let image = NSImage(size: NSSize(width: 22, height: 16))
 image.addRepresentation(render(16))
 image.addRepresentation(render(32))
 try! image.tiffRepresentation!.write(to: URL(fileURLWithPath: out))
 // A large preview to check the drawing.
 let big = render(128)
-try! big.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out.replacingOccurrences(of: ".tiff", with: "-preview.png")))
+let preview = String(out.dropLast(5)) + "-preview.png"
+try! big.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: preview))
 print("wrote \(out)")

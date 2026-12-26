@@ -5,7 +5,7 @@ import InputMethodKit
 /// `Kanmli --register` (used by scripts/install.sh): register this bundle as an input source and
 /// enable it. `--disable` turns it off (scripts/uninstall.sh). `--status` prints what macOS knows.
 func inputSources() -> [TISInputSource] {
-    let id = Bundle.main.bundleIdentifier ?? ""
+    guard let id = Bundle.main.bundleIdentifier, !id.isEmpty else { return [] }
     let filter = [kTISPropertyBundleID as String: id] as CFDictionary
     return (TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource]) ?? []
 }
@@ -31,12 +31,14 @@ let args = CommandLine.arguments
 if args.contains("--register") {
     let st = TISRegisterInputSource(Bundle.main.bundleURL as CFURL)
     print("register: \(st == noErr ? "ok" : "error \(st)")")
+    var failed = st != noErr
     for s in inputSources() {
         let e = TISEnableInputSource(s)
         print("enable: \(e == noErr ? "ok" : "error \(e)")")
+        if e != noErr { failed = true }
     }
     printStatus()
-    exit(0)
+    exit(failed ? 1 : 0)
 }
 if args.contains("--disable") {
     for s in inputSources() { _ = TISDisableInputSource(s) }
@@ -44,8 +46,13 @@ if args.contains("--disable") {
     exit(0)
 }
 if args.contains("--select") {
-    for s in inputSources() { print("select: \(TISSelectInputSource(s) == noErr ? "ok" : "error")") }
-    exit(0)
+    var failed = false
+    for s in inputSources() {
+        let st = TISSelectInputSource(s)
+        print("select: \(st == noErr ? "ok" : "error \(st)")")
+        if st != noErr { failed = true }
+    }
+    exit(failed ? 1 : 0)
 }
 if args.contains("--status") {
     printStatus()
@@ -74,12 +81,25 @@ if args.contains("--migrate") {
 /// suggestion for each Latin word, with what was learned, the base and the default words
 /// (`KANMLI_HOME` chooses another user folder). For checking a packaged copy; nothing is learned.
 if let i = args.firstIndex(of: "--top") {
-    var words = Array(args[(i + 1)...])
+    Engine.skipAutoMigration = true
+    var rawArgs = Array(args[(i + 1)...])
+    var words: [String] = []
     var dialect = Dialect.darija
-    if let j = words.firstIndex(of: "--dialect"), j + 1 < words.count {
-        dialect = Dialect(key: words[j + 1]) ?? .darija
-        words.removeSubrange(j...(j + 1))
+    var k = 0
+    while k < rawArgs.count {
+        if rawArgs[k] == "--dialect" {
+            guard k + 1 < rawArgs.count, let d = Dialect(key: rawArgs[k + 1]) else {
+                fputs("error: invalid or missing --dialect (expected darija|standard|egyptian|levantine|gulf|iraqi|automatic)\n", stderr)
+                exit(2)
+            }
+            dialect = d
+            k += 2
+        } else {
+            words.append(rawArgs[k])
+            k += 1
+        }
     }
+    rawArgs.removeAll()
     let e = Engine.shared
     guard e.isReady else { print("error: \(e.loadError ?? "the engine did not load")"); exit(1) }
     e.setLearning(false)
@@ -109,5 +129,14 @@ DistributedNotificationCenter.default().addObserver(
     object: nil, queue: .main) { _ in noteLatinLayout() }
 Settings.log("started, engine ready=\(Engine.shared.isReady) \(Engine.shared.loadError ?? "")")
 _ = Engine.shared   // load the model now, not on the first key
+// Flush pending weak votes, score counts and journal writes on graceful termination.
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
+let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+sigTermSource.setEventHandler { Engine.shared.close(); exit(0) }
+sigTermSource.resume()
+let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+sigIntSource.setEventHandler { Engine.shared.close(); exit(0) }
+sigIntSource.resume()
 NSApplication.shared.setActivationPolicy(.accessory)
 NSApplication.shared.run()

@@ -10,6 +10,8 @@ BUILD="${KANMLI_BUILD:-$ROOT/build}"   # scripts/package.sh builds into build/pa
 RUST_TARGET="$ROOT/build/rust"             # shared, so a package build reuses the compiled engine
 APP="$BUILD/Kanmli.app"
 TOOLCHAIN="${KANMLI_TOOLCHAIN:-}"   # e.g. +1.99.1
+CARGO=(cargo)
+[ -n "$TOOLCHAIN" ] && CARGO+=("$TOOLCHAIN")
 MODEL="$ROOT/models/type3arabi.dat"
 MODEL_SHA="ee62d19aba4c64818ff0bbabcc7d2db9a3abcd8bb629da4fba5982de8a47a9bb"
 
@@ -20,7 +22,7 @@ echo "== checking the model"
 echo "$MODEL_SHA  $MODEL" | shasum -a 256 -c - >/dev/null || { echo "models/type3arabi.dat is not the expected file: run scripts/fetch-model.sh"; exit 1; }
 
 echo "== checking the default word list"
-(cd "$ROOT/core" && CARGO_TARGET_DIR="$RUST_TARGET" cargo $TOOLCHAIN build -q --release --locked --bin kanmli-profile)
+(cd "$ROOT/core" && CARGO_TARGET_DIR="$RUST_TARGET" "${CARGO[@]}" build -q --release --locked --bin kanmli-profile)
 "$RUST_TARGET/release/kanmli-profile" check-words "$WORDS"
 
 ARCHS="${KANMLI_ARCHS:-$(uname -m)}"   # arm64, or "arm64 x86_64" for a universal app
@@ -29,7 +31,7 @@ LIBS=()
 for a in $ARCHS; do
   case "$a" in arm64) T=aarch64-apple-darwin ;; x86_64) T=x86_64-apple-darwin ;; *) echo "unknown arch $a"; exit 1 ;; esac
   (cd "$ROOT/core" && CARGO_TARGET_DIR="$RUST_TARGET" MACOSX_DEPLOYMENT_TARGET=13.0 \
-     cargo $TOOLCHAIN build --release --locked --target "$T" --lib)
+     "${CARGO[@]}" build --release --locked --target "$T" --lib)
   LIBS+=("$RUST_TARGET/$T/release/libkanmli_core.a")
 done
 mkdir -p "$BUILD/lib"

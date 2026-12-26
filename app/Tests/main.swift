@@ -7,7 +7,12 @@ let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["KANMLI_ROOT
 let model = root.appendingPathComponent("models/type3arabi.dat")
 let suite = "kanmli.tests.\(getpid())"
 Settings.store = UserDefaults(suiteName: suite)!
-defer { UserDefaults().removePersistentDomain(forName: suite) }
+var tempDirs: [URL] = []
+func cleanupAndExit(_ code: Int32) -> Never {
+    for d in tempDirs { try? FileManager.default.removeItem(at: d) }
+    UserDefaults().removePersistentDomain(forName: suite)
+    exit(code)
+}
 
 var passed = 0, failed = 0
 setbuf(stdout, nil)
@@ -152,7 +157,7 @@ if args.count == 3, args[1] == "learn-1" || args[1] == "learn-2" {
 // MARK: - Key translation
 
 guard let fr = KeyLayout(id: KeyLayout.frenchPC), let us = KeyLayout(id: KeyLayout.us) else {
-    print("FAIL: French-PC or US layout data not found"); exit(1)
+    print("FAIL: French-PC or US layout data not found"); cleanupAndExit(1)
 }
 let frExpect: [(UInt16, Bool, String)] = [
     (12, false, "a"), (0, false, "q"), (13, false, "z"), (6, false, "w"), (46, false, ","), (41, false, "m"),
@@ -391,6 +396,7 @@ do {   // other keys while typing
 /// A typist with learning on, in a fresh learning folder.
 func learningTypist(_ layoutID: String = KeyLayout.frenchPC) -> (Typist, Engine, URL) {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kanmli-learn-\(UUID().uuidString)")
+    tempDirs.append(dir)
     Settings.learning = true
     let (c, e) = makeComposer(layoutID, userDir: dir)
     return (Typist(composer: c, layout: c.layout!), e, dir)
@@ -572,8 +578,14 @@ do {
         p.environment = ProcessInfo.processInfo.environment
         let out = Pipe()
         p.standardOutput = out
-        try? p.run()
+        do {
+            try p.run()
+        } catch {
+            check(false, "child process \(mode) failed to start", "\(error)")
+            return ""
+        }
         p.waitUntilExit()
+        check(p.terminationStatus == 0, "child process \(mode) exited 0", "status=\(p.terminationStatus)")
         return String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
@@ -719,5 +731,142 @@ do {   // copying the folder of a build from before 0.4 (another name)
     UserDefaults().removePersistentDomain(forName: newSuite)
 }
 
+// MARK: - Audit regression tests
+
+do {   // raw_first: after choosing Latin (Esc), Space keeps Latin, ⌥1 picks first Arabic, arrows enter Arabic
+    let (t, e, dir) = learningTypist()
+    t.type("salam"); t.key(Key.escape)
+    check(t.client.string == "salam", "Esc commits Latin")
+    e.close()
+    let e2 = Engine(model: model, userDirectory: dir)
+    let c2 = Composer(engine: e2, display: MockDisplay())
+    c2.activate()
+    let t2 = Typist(composer: c2, layout: c2.layout!)
+    t2.type("salam")
+    check(t2.composer.list.rawIndex == 0, "raw_first puts RawLatin at index 0", "\(t2.composer.list.items.map { "\($0.k):\($0.t)" })")
+    let firstArabic = t2.composer.list.choiceIndices.first.map { t2.composer.list.items[$0].t } ?? ""
+    t2.key(Key.space)
+    check(t2.client.string == "salam ", "raw_first: Space keeps Latin", "got «\(t2.client.string)»")
+    // Re-trigger raw_first with Down then Space: Down moves from RawLatin (index 0) to first Arabic.
+    t2.type("salam")
+    check(t2.composer.list.rawIndex == 0, "raw_first still active after plain Space")
+    t2.key(Key.down); t2.key(Key.space)
+    check(t2.client.string == "salam " + firstArabic + " ", "raw_first: Down then Space picks first Arabic", "got «\(t2.client.string)»")
+    // Re-commit Esc to re-activate raw_first, then test ⌥1 picks first Arabic choice, not RawLatin.
+    t2.type("salam"); t2.key(Key.escape)
+    t2.type("salam")
+    check(t2.composer.list.rawIndex == 0, "raw_first active again after Esc")
+    t2.key(18, option: true)
+    check(t2.client.string.hasSuffix("salam" + firstArabic + " "), "raw_first: ⌥1 picks first Arabic candidate", "got «\(t2.client.string)»")
+    // Confirm ⌥1 explicitly replaces RAW_LATIN as the sticky choice (disabling raw_first).
+    t2.type("salam")
+    check(t2.composer.list.rawIndex != 0 && t2.composer.list.items.first?.t == firstArabic,
+          "raw_first cleared after explicit ⌥1 Arabic pick",
+          "\(t2.composer.list.items.map { "\($0.k):\($0.t)" })")
+    e2.close()
+}
+
+do {   // Moroccan ݣ (U+0763) recognized as Arabic letter; tatweel rejected
+    check(isArabicLetter("ݣ"), "U+0763 (ݣ) is an Arabic letter")
+    check(!isArabicLetter("ـ"), "tatweel (U+0640) is not an Arabic letter")
+}
+
+do {   // MenuText.score singular/plural and clamping
+    check(MenuText.score(ScoreTotals(committed: 1, kept: 1, picked: 0, corrected: 0), days: 1)
+          == "First choice right: 100% of 1 word (last 1 day)", "score singular")
+    check(MenuText.score(ScoreTotals(committed: 2, kept: 5, picked: 0, corrected: 0))
+          == "First choice right: 100% of 2 words (last 7 days)", "score clamped to 100%")
+    check(MenuText.score(ScoreTotals(committed: 2, kept: -1, picked: 0, corrected: 0))
+          == "First choice right: 0% of 2 words (last 7 days)", "score clamped to 0%")
+}
+
+do {   // deadKey and erased cleared on mouseDown / commitComposition / ⌘ shortcut
+    let t = fresh(KeyLayout.frenchPC)
+    t.key(33)   // French ^ dead key
+    check(t.composer.layout?.hasPendingDeadKey == true, "dead key pending")
+    t.composer.mouseDown()
+    check(t.composer.layout?.hasPendingDeadKey == false, "mouseDown clears dead key")
+    t.key(33)
+    t.composer.commitComposition(client: t.client)
+    check(t.composer.layout?.hasPendingDeadKey == false, "commitComposition clears dead key")
+    t.key(33)
+    t.press(KeyPress(keyCode: 1, command: true))
+    check(t.composer.layout?.hasPendingDeadKey == false, "⌘ shortcut clears dead key")
+}
+
+do {   // settle does not merge two words across a deleted space; Joiner excluded from history
+    let (t, _, _) = learningTypist()
+    t.type("el yom ")
+    check(!t.composer.history.contains { $0.word == "ال" }, "Joiner is not added to history", "\(t.composer.history.map(\.word))")
+
+    let (t2, _, _) = learningTypist()
+    t2.type("wach daba ")
+    let beforeCount = t2.composer.history.count
+    check(beforeCount == 2, "two words in history")
+    let spacePos = (t2.client.string as NSString).range(of: " ").location
+    t2.composer.mouseDown()
+    t2.client.sel = NSRange(location: spacePos + 1, length: 0)
+    t2.key(Key.delete)   // deletes space between wach and daba
+    t2.composer.settle(client: t2.client)
+    check(t2.composer.history.isEmpty, "deleting space between two recent words drops both instead of merging",
+          "\(t2.composer.history.map(\.word))")
+}
+
+do {   // Migration: reject symlink old dir, reject new inside old, profile == 2 -> automatic, existing dialect doesn't block other keys
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("kanmli-mig-sec-\(UUID().uuidString)")
+    tempDirs.append(root)
+    let realOld = root.appendingPathComponent("realOld")
+    try? fm.createDirectory(at: realOld.appendingPathComponent("user"), withIntermediateDirectories: true)
+    fm.createFile(atPath: realOld.appendingPathComponent("user/score.tsv").path, contents: Data("ok".utf8))
+    let symOld = root.appendingPathComponent("symOld")
+    try? fm.createSymbolicLink(at: symOld, withDestinationURL: realOld)
+    let dst = root.appendingPathComponent("dst")
+    check(((try? Migration.copyData(from: symOld, to: dst)) ?? -1) == 0 && !fm.fileExists(atPath: dst.path),
+          "Migration refuses symlink old directory")
+    let nested = realOld.appendingPathComponent("nested")
+    check(((try? Migration.copyData(from: realOld, to: nested)) ?? -1) == 0 && !fm.fileExists(atPath: nested.path),
+          "Migration refuses destination inside source")
+
+    let oldDom = "kanmli.tests.old2.\(getpid())", newDom = "kanmli.tests.new2.\(getpid())"
+    CFPreferencesSetAppValue("profile" as CFString, 2 as CFNumber, oldDom as CFString)
+    CFPreferencesSetAppValue("letters" as CFString, "french" as CFString, oldDom as CFString)
+    CFPreferencesAppSynchronize(oldDom as CFString)
+    let st = UserDefaults(suiteName: newDom)!
+    st.set("egyptian", forKey: "dialect")
+    check(Migration.copySettings(from: oldDom, to: st), "existing dialect does not block copying remaining settings")
+    check(st.string(forKey: "dialect") == "egyptian" && st.string(forKey: "letters") == "french",
+          "existing dialect preserved and letters copied")
+    UserDefaults().removePersistentDomain(forName: oldDom)
+    UserDefaults().removePersistentDomain(forName: newDom)
+
+    let oldDom3 = "kanmli.tests.old3.\(getpid())", newDom3 = "kanmli.tests.new3.\(getpid())"
+    CFPreferencesSetAppValue("profile" as CFString, 2 as CFNumber, oldDom3 as CFString)
+    CFPreferencesAppSynchronize(oldDom3 as CFString)
+    let st3 = UserDefaults(suiteName: newDom3)!
+    check(Migration.copySettings(from: oldDom3, to: st3) && st3.string(forKey: "dialect") == "automatic",
+          "profile == 2 migrates to automatic")
+    UserDefaults().removePersistentDomain(forName: oldDom3)
+    UserDefaults().removePersistentDomain(forName: newDom3)
+}
+
+do {   // Function keys (F1, F2, F5, F12, Help, Clear) pass through when idle; dead key alone stays swallowed
+    let fnKeys: [(String, UInt16)] = [
+        ("F1", 122), ("F2", 120), ("F5", 96), ("F12", 111), ("Help", 114), ("Clear", 71),
+    ]
+    for layoutID in [KeyLayout.frenchPC, KeyLayout.us] {
+        let name = layoutID == KeyLayout.frenchPC ? "French-PC" : "US"
+        let t = fresh(layoutID)
+        for (label, code) in fnKeys {
+            check(!t.composer.handle(KeyPress(keyCode: code), client: t.client),
+                  "\(name): \(label) (code \(code)) passes through to app when idle")
+        }
+    }
+    let fr = fresh(KeyLayout.frenchPC)
+    check(fr.composer.handle(KeyPress(keyCode: 33), client: fr.client)
+          && fr.composer.layout?.hasPendingDeadKey == true,
+          "French-PC: ^ dead key alone is still swallowed")
+}
+
 print("\(passed) passed, \(failed) failed")
-exit(failed == 0 ? 0 : 1)
+cleanupAndExit(failed == 0 ? 0 : 1)

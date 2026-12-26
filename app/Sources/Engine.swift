@@ -17,7 +17,11 @@ struct CandidateList: Decodable {
     var items: [Item] = []
 
     var isEmpty: Bool { items.isEmpty }
-    /// Arabic (and number) candidates; the raw-Latin item is always last and kept apart.
+    /// Index of the raw-Latin candidate (usually last, or 0 when the spelling was kept in Latin before).
+    var rawIndex: Int? { items.firstIndex(where: { $0.isRawLatin }) }
+    /// Indices into `items` of the non-Latin (Arabic / number / joiner) candidates, in display order.
+    var choiceIndices: [Int] { items.indices.filter { !items[$0].isRawLatin } }
+    /// Arabic (and number) candidates; the raw-Latin item is kept apart.
     var choices: [Item] { items.filter { !$0.isRawLatin } }
 }
 
@@ -168,9 +172,11 @@ struct ScoreTotals: Decodable {
 /// Menu lines (kept here so the tests can check them).
 enum MenuText {
     static func score(_ t: ScoreTotals, days: Int = 7) -> String {
-        guard t.committed > 0 else { return "First choice right: no words yet (last \(days) days)" }
-        let pct = Int((Double(t.kept) * 100 / Double(t.committed)).rounded())
-        return "First choice right: \(pct)% of \(t.committed) words (last \(days) days)"
+        let dayLabel = days == 1 ? "last 1 day" : "last \(days) days"
+        guard t.committed > 0 else { return "First choice right: no words yet (\(dayLabel))" }
+        let pct = min(100, max(0, Int((Double(t.kept) * 100 / Double(t.committed)).rounded())))
+        let wordLabel = t.committed == 1 ? "1 word" : "\(t.committed) words"
+        return "First choice right: \(pct)% of \(wordLabel) (\(dayLabel))"
     }
 
     static func base(_ b: BaseInfo) -> String {
@@ -190,10 +196,13 @@ final class Engine {
     private let decoder = JSONDecoder()
     private(set) var loadError: String?
 
+    /// Set true by CLI modes like `--top` so inspecting suggestions does not trigger migration.
+    static var skipAutoMigration = false
+
     /// The app's engine: the model inside the bundle, learning in Application Support, the default
     /// word list and a packaged writing profile from the bundle.
     static let shared: Engine = {
-        if !Engine.homeIsOverridden { Migration.atFirstStart() }
+        if !Engine.homeIsOverridden && !Engine.skipAutoMigration { Migration.atFirstStart() }
         guard let model = Bundle.main.url(forResource: "type3arabi", withExtension: "dat") else {
             return Engine(error: "type3arabi.dat is missing from the app bundle")
         }
@@ -225,8 +234,9 @@ final class Engine {
 
     /// `userDirectory` nil: nothing is learned on disk.
     init(model: URL, userDirectory: URL?) {
-        if let u = userDirectory {
-            try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        if let u = userDirectory, FileManager.default.fileExists(atPath: model.path) {
+            try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
         }
         kn = model.path.withCString { m in
             if let u = userDirectory { return u.path.withCString { kanmli_open(m, $0) } }
@@ -234,7 +244,7 @@ final class Engine {
         }
         if kn == nil {
             loadError = "the model could not be loaded"
-            NSLog("Kanmli: the model could not be loaded from \(model.path)")
+            NSLog("Kanmli: the model could not be loaded (%@)", model.lastPathComponent)
         }
         setDialect(Settings.dialect)
         setLearning(Settings.learning)
@@ -271,14 +281,14 @@ final class Engine {
     func current() -> CandidateList { kn.map { list(kanmli_list($0)) } ?? CandidateList() }
 
     func commit(index: Int, how: CommitHow) -> CommitResult {
-        guard let kn, let p = kanmli_commit(kn, UInt32(max(0, index)), how.rawValue) else { return CommitResult() }
+        guard let kn, let p = kanmli_commit(kn, UInt32(clamping: max(0, index)), how.rawValue) else { return CommitResult() }
         let data = Data(bytes: p, count: strlen(p))
         return (try? decoder.decode(CommitResult.self, from: data)) ?? CommitResult()
     }
 
     func reopen(latin: String, rank: Int) -> CandidateList {
         guard let kn else { return CandidateList() }
-        return latin.withCString { list(kanmli_reopen(kn, $0, UInt32(max(0, rank)))) }
+        return latin.withCString { list(kanmli_reopen(kn, $0, UInt32(clamping: max(0, rank)))) }
     }
 
     func reset() { if let kn { kanmli_reset(kn) } }
@@ -310,13 +320,13 @@ final class Engine {
     func letters(_ latin: String, pos: Int) -> [String] {
         guard let kn else { return [] }
         struct Letters: Decodable { let items: [CandidateList.Item] }
-        guard let p = latin.withCString({ kanmli_letters(kn, $0, UInt32(pos)) }) else { return [] }
+        guard let p = latin.withCString({ kanmli_letters(kn, $0, UInt32(clamping: max(0, pos))) }) else { return [] }
         let l = try? decoder.decode(Letters.self, from: Data(bytes: p, count: strlen(p)))
         return l?.items.map(\.t) ?? []
     }
 
     func recent(_ n: Int) -> [LearnedItem] {
-        guard let kn, let p = kanmli_recent(kn, UInt32(n)) else { return [] }
+        guard let kn, let p = kanmli_recent(kn, UInt32(clamping: max(0, n))) else { return [] }
         return (try? decoder.decode([LearnedItem].self, from: Data(bytes: p, count: strlen(p)))) ?? []
     }
 
@@ -340,7 +350,7 @@ final class Engine {
 
     /// The local time zone, for the per-day score.
     func updateTimeZone() {
-        if let kn { kanmli_set_utc_offset(kn, Int32(TimeZone.current.secondsFromGMT())) }
+        if let kn { kanmli_set_utc_offset(kn, Int32(clamping: TimeZone.current.secondsFromGMT())) }
     }
 
     /// The default word list (`data/default-words.tsv`, copied into the app when it is built).
@@ -405,7 +415,7 @@ final class Engine {
 
     func score(days: Int) -> ScoreTotals {
         guard let kn else { return ScoreTotals() }
-        return decode(kanmli_score(kn, UInt32(max(1, days))), ScoreTotals())
+        return decode(kanmli_score(kn, UInt32(clamping: max(1, days))), ScoreTotals())
     }
 
     /// The first suggestion for `latin` typed from scratch (with what was learned and the base).

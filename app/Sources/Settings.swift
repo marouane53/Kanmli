@@ -93,18 +93,31 @@ enum Settings {
     }
 
     /// `defaults write org.kanmli.inputmethod.Kanmli debug -bool true`: log events to
-    /// ~/Library/Logs/Kanmli.log. Key codes only, never the characters typed. Off by default.
+    /// ~/Library/Logs/Kanmli.log. Note: virtual key codes + modifiers can reconstruct typed text;
+    /// keep off except while troubleshooting, and remove with `scripts/uninstall.sh --purge`.
     static var debug: Bool { d.bool(forKey: "debug") }
+    private static let maxLogBytes: off_t = 1_048_576
 
     static func log(_ msg: @autoclosure () -> String) {
         guard debug else { return }
-        let url = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Logs/Kanmli.log")
+        let logsDir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let url = logsDir.appendingPathComponent("Kanmli.log")
         let line = "\(Date()) \(msg())\n"
-        if let h = try? FileHandle(forWritingTo: url) {
-            h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
-        } else {
-            try? line.write(to: url, atomically: true, encoding: .utf8)
+        guard let data = line.data(using: .utf8) else { return }
+        var st = stat()
+        if lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_size > maxLogBytes {
+            let prev = logsDir.appendingPathComponent("Kanmli.log.1")
+            try? FileManager.default.removeItem(at: prev)
+            try? FileManager.default.moveItem(at: url, to: prev)
+        }
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        data.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress else { return }
+            _ = write(fd, ptr, raw.count)
         }
     }
 

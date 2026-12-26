@@ -23,15 +23,15 @@ if [ -f "$OUT" ] && [ "$(sha256 "$OUT")" = "$SHA" ]; then
   echo "models/type3arabi.dat is already here and correct"
   exit 0
 fi
-TMP="$OUT.download"
-rm -f "$TMP"
+TMP="$(mktemp "$ROOT/models/type3arabi.dat.download.XXXXXX")"
+trap 'rm -f "$TMP"' EXIT
 echo "downloading $URL"
-curl --fail --location --proto '=https,file' --retry 3 --output "$TMP" "$URL"
+curl --fail --location --proto '=https,file' --proto-redir '=https' --connect-timeout 15 --retry 3 --output "$TMP" "$URL"
 GOT="$(sha256 "$TMP")"
 if [ "$GOT" != "$SHA" ]; then
-  rm -f "$TMP"
   echo "the downloaded file is not the expected model (SHA-256 $GOT, expected $SHA)"
   exit 1
 fi
 mv "$TMP" "$OUT"
+trap - EXIT
 echo "models/type3arabi.dat: SHA-256 checked"
