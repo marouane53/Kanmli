@@ -1,6 +1,11 @@
 # Build output and packages
 build/
 dist/
+linux/pkg/src/
+linux/pkg/pkg/
+linux/pkg/kanmli/
+linux/pkg/*.pkg.tar.*
+linux/pkg/*.dat
 # The language model: scripts/fetch-model.sh downloads it
 models/*.dat
 # macOS
