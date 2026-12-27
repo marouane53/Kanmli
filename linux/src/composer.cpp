@@ -317,13 +317,20 @@ bool Composer::handleComposing(TextClient &client, const Key &key, int code) {
     return true;
 }
 
-// The item to commit: the highlighted choice, or the raw Latin when a reopened word was one.
+// The item to commit: the highlighted choice, or the raw Latin when that is what is kept.
 int Composer::chosenIndex() const {
     if (selected_ < static_cast<int>(list_.choices())) return list_.choiceIndex[static_cast<size_t>(selected_)];
     for (size_t i = 0; i < list_.items.size(); i++) {
         if (list_.items[i].kind == "RawLatin") return static_cast<int>(i);
     }
     return 0;
+}
+
+// The core puts the raw Latin first once the user has kept it for this word: then no choice of the list
+// is highlighted (`selected_` is past the choices) and Space or Enter keep the Latin.
+int Composer::firstSelection() const {
+    bool latin = !list_.items.empty() && list_.items[0].kind == "RawLatin";
+    return latin ? static_cast<int>(list_.choices()) : 0;
 }
 
 CommitResult Composer::commit(TextClient &client, unsigned how) {
@@ -335,7 +342,7 @@ CommitResult Composer::commit(TextClient &client, unsigned how) {
     if (r.kind == "Joiner" || how == KANMLI_PUNCT || r.text.empty()) {
         anchor_.reset();
     } else {
-        anchor_ = Anchor{r.key, r.latin, r.text, r.rank, r.space};
+        anchor_ = Anchor{r.key, r.latin, r.text, r.rank, r.space, r.kind == "RawLatin"};
     }
     clear(client);
     noteCommit(r);
@@ -495,7 +502,7 @@ bool Composer::reopenAfterBackspace(TextClient &client) {
     // list is highlighted and Space or Enter keep the Latin.)
     int item = l.sel;
     for (size_t i = 0; i < l.items.size(); i++) {
-        if (l.items[i].text == a.word) {
+        if (l.items[i].text == a.word && (l.items[i].kind == "RawLatin") == a.raw) {
             item = static_cast<int>(i);
             break;
         }
@@ -527,7 +534,7 @@ void Composer::pick(TextClient &client, int index) {
 
 void Composer::keepWord(TextClient &client) {
     if (!composing() || client.id() != context_) return;
-    commit(client, KANMLI_PICK);
+    commit(client, KANMLI_ENTER);
     forget();
 }
 
@@ -544,7 +551,7 @@ void Composer::show(TextClient &client, const CandidateList &list) {
     if (letterMode_ && utf8::lengthValidated(list_.raw) > 2) letterMode_ = false;
     if (letterMode_) rebuildLetters();
     context_ = client.id();
-    selected_ = 0;   // `navigated_` stays: it is for the whole word, as in Composer.swift
+    selected_ = firstSelection();   // `navigated_` stays: it is for the whole word, as in Composer.swift
     showNow(client);
 }
 
@@ -580,7 +587,7 @@ void Composer::clear(TextClient &client) {
 // The user may have turned the page with the mouse: the selection moves to the first word of that page.
 void Composer::syncPage(TextClient &client) {
     int page = client.shownPage();
-    // `selected_` past the choices (the raw Latin of a reopened word) is shown on the first page.
+    // `selected_` past the choices (the raw Latin) is shown on the first page.
     int current = selected_ < static_cast<int>(list_.choices()) ? selected_ / kPageSize : 0;
     if (page >= 0 && page != current && page * kPageSize < static_cast<int>(list_.choices())) {
         selected_ = page * kPageSize;
@@ -591,7 +598,7 @@ void Composer::move(TextClient &client, int delta) {
     int n = static_cast<int>(list_.choices());
     if (n == 0) return;
     navigated_ = true;
-    if (selected_ >= n) {   // the raw Latin of a reopened word is highlighted: leave it
+    if (selected_ >= n) {   // the raw Latin is highlighted: leave it
         selected_ = delta < 0 ? n - 1 : std::min(delta - 1, n - 1);
     } else if (delta == 1 || delta == -1) {
         selected_ = (selected_ + delta + n) % n;   // wrap
@@ -613,7 +620,7 @@ void Composer::switchDialect(TextClient &client) {
     setDialect(settings_.other());
     if (composing()) {
         if (!letterMode_) list_ = core_.current();   // the letters do not depend on the dialect
-        selected_ = 0;
+        selected_ = firstSelection();
         showNow(client);
     } else {
         client.toast(std::string(dialectArabic(settings_.dialect)) + " · " + dialectLabel(settings_.dialect));
@@ -629,7 +636,7 @@ bool Composer::configure(const Settings &settings) {
     core_.setDialect(static_cast<unsigned>(settings_.dialect));
     if (!composing()) return false;
     if (!letterMode_) list_ = core_.current();
-    selected_ = 0;
+    selected_ = firstSelection();
     return true;
 }
 

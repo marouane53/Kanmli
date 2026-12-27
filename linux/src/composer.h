@@ -118,6 +118,8 @@ private:
     // The Arabic-or-Latin token around the caret: (the part before the caret, the part after).
     std::optional<std::pair<std::string, std::string>> tokenAround(TextClient &client) const;
     int chosenIndex() const;
+    // What is highlighted first: the first item of the core.
+    int firstSelection() const;
     // Learn the corrections of words edited in place.
     void finalize();
     void prune();
@@ -149,6 +151,7 @@ private:
         int rank = 0;
         // A space followed the word: the first Backspace lets the app delete it, the next one reopens.
         bool trailingSpace = false;
+        bool raw = false;   // the raw Latin was kept
     };
     std::optional<Anchor> anchor_;
     // A word reopened with Backspace, and a reopened word erased to nothing (waiting for a retype).

@@ -553,6 +553,32 @@ int main() {
             t.key(FcitxKey_Return);
             check(t.client.text == "salam", "learning on: Esc, reopen, Enter keeps the Latin", t.client.text);
         }
+        for (auto end : {FcitxKey_space, FcitxKey_Return}) {   // the kept Latin is then the first proposal
+            t = Typist();
+            t.type("salam");
+            t.key(FcitxKey_Escape);
+            t.client.text.clear();
+            t.type("salam");
+            check(t.composer->selected() >= static_cast<int>(t.list().choices()), "a kept Latin word is highlighted first");
+            t.key(end);
+            check(t.client.text == (end == FcitxKey_space ? "salam " : "salam"), "a kept Latin word stays Latin", t.client.text);
+        }
+        t = Typist();
+        t.type("salam");
+        t.key(FcitxKey_Escape);
+        t.type(" ");
+        t.type("salam");
+        t.key(FcitxKey_d, KeyStates{KeyState::Ctrl, KeyState::Shift});
+        check(t.composer->composing() && t.composer->selected() == (t.list().items[0].kind == "RawLatin" ? static_cast<int>(t.list().choices()) : 0),
+              "a dialect switch highlights the first item of the core", std::to_string(t.composer->selected()));
+
+        t = Typist();   // a digit is also in the list as a number: the raw text is the one that was kept
+        t.type("2");
+        t.key(FcitxKey_Escape);
+        t.key(FcitxKey_BackSpace);
+        check(t.composer->composing() && t.composer->selected() >= static_cast<int>(t.list().choices()),
+              "reopen after Esc highlights the raw digit", std::to_string(t.composer->selected()));
+
         t = Typist();   // the same for an Arabic word that was picked: learning moves it to the top
         t.type("salam");
         t.key(FcitxKey_Down);
@@ -818,7 +844,7 @@ int main() {
         check(t.composer->composing(), "a lock key does not end the word");
         std::string highlighted = t.choice(0);
         t.composer->keepWord(t.client);
-        check(!t.composer->composing() && t.client.text.rfind(highlighted, 0) == 0 && !highlighted.empty(),
+        check(!t.composer->composing() && t.client.text == highlighted && !highlighted.empty(),
               "leaving for another input method keeps the word", t.client.text);
 
         t = Typist();

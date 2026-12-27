@@ -219,7 +219,7 @@ void run(Instance &inst) {
 
     // Switching to another input method keeps the highlighted word.
     type("slm");
-    frontend->call<ITestFrontend::pushCommitExpectation>("\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85 ");
+    frontend->call<ITestFrontend::pushCommitExpectation>("\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85");
     instance->setCurrentInputMethod(ic, "testim", false);
     CHECK(preedit().empty());
     instance->setCurrentInputMethod(ic, "kanmli", false);
@@ -295,10 +295,12 @@ void run(Instance &inst) {
     CHECK(preedit() == "slm");
     frontend->call<ITestFrontend::pushCommitExpectation>("slm");
     press(Key(FcitxKey_Escape));
-    // An app that does not tell its text: Backspace is the app's.
+    // An app that does not tell its text: Backspace is the app's. (Esc kept the Latin text of this word:
+    // it is now the first proposal, so no choice of the list is highlighted and Space keeps it.)
     ic->setCapabilityFlags(CapabilityFlag::Preedit);
     type("slm");
-    frontend->call<ITestFrontend::pushCommitExpectation>(candidate(0) + " ");
+    CHECK(candidates()->cursorIndex() == -1);
+    frontend->call<ITestFrontend::pushCommitExpectation>("slm ");
     type(" ");
     CHECK(!press(Key(FcitxKey_BackSpace)));
     CHECK(!press(Key(FcitxKey_BackSpace)));
@@ -433,8 +435,9 @@ int main() {
     std::filesystem::remove_all(conf);
     // JSON numbers must not depend on the locale (a comma-decimal locale, when installed).
     for (const char *l : {"de_DE.UTF-8", "fr_FR.UTF-8"}) std::setlocale(LC_NUMERIC, l);
-    // The addon and its config come from the build folder; the test frontend from Fcitx5.
-    setupTestingEnvironment(KANMLI_BUILD_DIR, {"/usr/lib/fcitx5", "."}, {"testing", "/usr/share/fcitx5/testing"});
+    // The addon and its config come from the build folder; the test frontend from Fcitx5
+    // (setupTestingEnvironment adds its folders after these).
+    setupTestingEnvironment(KANMLI_BUILD_DIR, {"."}, {"testing"});
     char arg0[] = "addon_test";
     char arg1[] = "--disable=all";
     char arg2[] = "--enable=testfrontend,testim,kanmli";

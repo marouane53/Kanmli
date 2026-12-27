@@ -217,7 +217,7 @@ void KanmliEngine::render(InputContext *ic, const CandidateList &list, int selec
         for (size_t i = 0; i < list.choices(); i++) {
             candidates->append<Candidate>(this, static_cast<int>(i), list.choice(i).text);
         }
-        // `selected` is past the choices when the raw Latin of a reopened word is the one to keep.
+        // `selected` is past the choices when the raw Latin is the one to keep.
         bool onChoice = selected < static_cast<int>(list.choices());
         candidates->setPage(onChoice ? selected / kPageSize : 0);
         candidates->setGlobalCursorIndex(onChoice ? selected : -1);

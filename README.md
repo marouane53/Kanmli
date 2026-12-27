@@ -253,7 +253,7 @@ text around the cursor** (most GTK and Qt apps; some terminals and Electron apps
 do not, the rest works without it.
 AZERTY: the number row types `2 3 5 6 7 8 9` without Shift, like the Mac app, and Shift gives the other
 character of the key (`é " ( - è _ ç` on a French layout). On another layout where Shift gives the digits,
-such as Belgian, press a key once without Shift and Kanmli knows its other character.
+such as Belgian, Shift gives the French character until you have typed the key once without Shift.
 
 **Settings.** `fcitx5-configtool` → Input Method → Kanmli → configure: **Dialect**, **Learn the words
 you choose**, **AZERTY keyboards: the number row types digits**, and the debug switch (writes the kind of each key, never the letters, to
