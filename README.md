@@ -227,8 +227,9 @@ spelling only: it is not found behind a prefix typed in the same word (`w`, `b`,
 
 ## Linux (Fcitx5)
 
-An input method for [Fcitx5](https://fcitx-im.org) (tested on Arch/Omarchy with Hyprland on Wayland). It
-uses the same Rust core and model as the Mac app. The code is in `linux/`.
+An input method for [Fcitx5](https://fcitx-im.org) **5.1.12 or newer**. The automated tests ran on 5.1.24
+(Arch, x86-64) and 5.1.25 (Debian, ARM64). It uses the same Rust core and model as the Mac app. The code
+is in `linux/`.
 
 **Install.** The script needs `fcitx5`, `cmake`, `make`, a C++ compiler, `curl` and Rust. The package
 needs `base-devel` (install it first); `makepkg -s` then installs `cmake`, `git` and `cargo` (from `rust`
@@ -240,7 +241,7 @@ linux/scripts/install.sh --enable      # build, install with sudo, add Kanmli to
 cd linux/pkg && makepkg -si           # then restart Fcitx5 (see below)
 ```
 
-The script puts the addon in `/usr/lib/fcitx5`, the model in `/usr/share/kanmli`, and `kanmli-ctl` in
+The script puts the addon in the addon folder of Fcitx5 (`/usr/lib/fcitx5` on Arch), the model in `/usr/share/kanmli`, and `kanmli-ctl` in
 `/usr/bin`. With the package, add **Kanmli** yourself in `fcitx5-configtool`. Switch input methods with
 the key you set in Fcitx5 (often Ctrl+Space). Restart Fcitx5 after a package install:
 `systemctl --user restart omarchy-fcitx5.service` on Omarchy, else `fcitx5 -d -r`.
@@ -250,7 +251,9 @@ the key you set in Fcitx5 (often Ctrl+Space). Restart Fcitx5 after a package ins
 twice (bring a word back) and letter mode (edit a word in place) work **only in apps that give Fcitx5 the
 text around the cursor** (most GTK and Qt apps; some terminals and Electron apps do not). Where they
 do not, the rest works without it.
-AZERTY: the number row types `2 3 5 6 7 8 9` without Shift, like the Mac app.
+AZERTY: the number row types `2 3 5 6 7 8 9` without Shift, like the Mac app, and Shift gives the other
+character of the key (`é " ( - è _ ç` on a French layout). On another layout where Shift gives the digits,
+such as Belgian, press a key once without Shift and Kanmli knows its other character.
 
 **Settings.** `fcitx5-configtool` → Input Method → Kanmli → configure: **Dialect**, **Learn the words
 you choose**, **AZERTY keyboards: the number row types digits**, and the debug switch (writes the kind of each key, never the letters, to
@@ -276,9 +279,7 @@ sudo pacman -Rns kanmli-fcitx5-git     # if you installed the package; then run 
                                        # with --profile to take Kanmli out of Fcitx5
 ```
 
-**Known limits on Linux.** After Esc, reopening a Latin word and pressing Enter can insert an Arabic
-word when learning is on (a bug in the shared core, not yet fixed). There is no Mac menu: settings
-live in Fcitx5. Letters you delete or change in the app yourself, outside Kanmli's own editing, are not learned.
+**Known limits on Linux.** There is no Mac menu: settings live in Fcitx5. Letters you delete or change in the app yourself, outside Kanmli's own editing, are not learned.
 
 ## Windows
 

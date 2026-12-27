@@ -1,13 +1,14 @@
 # Kanmli for Fcitx5. Build: cmake -S linux -B build/linux && cmake --build build/linux
 cmake_minimum_required(VERSION 3.19)
-project(kanmli-fcitx5 VERSION 0.4.1 LANGUAGES CXX)
+project(kanmli-fcitx5 VERSION 0.4.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-find_package(Fcitx5Core REQUIRED)
+# 5.1.12 is the first version with FCITX_ADDON_FACTORY_V2.
+find_package(Fcitx5Core 5.1.12 REQUIRED)
 find_package(Fcitx5Utils REQUIRED)
 find_package(Fcitx5Config REQUIRED)
 include(GNUInstallDirs)

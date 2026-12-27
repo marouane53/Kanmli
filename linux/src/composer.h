@@ -2,6 +2,7 @@
 // field and the screen sit behind TextClient, so the rules can be tested with a mock.
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <functional>
 #include <optional>
@@ -166,6 +167,8 @@ private:
     std::vector<Written> history_;
     // The key states of the key being handled, as the keyboard gave them.
     fcitx::KeyStates rawStates_;
+    // What each key of the number row typed last without Shift (0: not typed yet).
+    std::array<char32_t, 10> unshifted_{};
     // The context of the last key: another one starts with no memory of the text before.
     void *lastContext_ = nullptr;
     void dropMemory();

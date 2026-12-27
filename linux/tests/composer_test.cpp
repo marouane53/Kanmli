@@ -543,6 +543,48 @@ int main() {
         t.key(FcitxKey_Down);
         check(t.composer->selected() == 0, "Down leaves the raw Latin for the first word", std::to_string(t.composer->selected()));
 
+        t = Typist();   // the same with learning on, where the Latin text moves to the top of the list
+        for (int round = 0; round < 3; round++) {
+            t.client.text.clear();
+            t.type("salam");
+            t.key(FcitxKey_Escape);
+            t.key(FcitxKey_BackSpace);
+            check(t.composer->composing(), "learning on: Backspace after Esc reopens");
+            t.key(FcitxKey_Return);
+            check(t.client.text == "salam", "learning on: Esc, reopen, Enter keeps the Latin", t.client.text);
+        }
+        t = Typist();   // the same for an Arabic word that was picked: learning moves it to the top
+        t.type("salam");
+        t.key(FcitxKey_Down);
+        t.key(FcitxKey_Down);
+        t.key(FcitxKey_Return);
+        const std::string picked = t.client.text;
+        t.key(FcitxKey_BackSpace);
+        check(t.composer->composing(), "learning on: Backspace after a pick reopens");
+        t.key(FcitxKey_Return);
+        check(!picked.empty() && t.client.text == picked, "learning on: pick, reopen, Enter keeps the pick",
+              picked + " / " + t.client.text);
+
+        {   // leaving the text field writes the votes that waited for a correction
+            auto dir = scratch() / "settle";
+            auto size = [&] {
+                uintmax_t n = 0;
+                for (const auto &e : std::filesystem::recursive_directory_iterator(dir))
+                    if (e.is_regular_file()) n += e.file_size();
+                return n;
+            };
+            Typist v({}, dir);
+            v.type("wach ");
+            v.core->flush();
+            auto before = size();
+            v.composer->forget(true);   // the caret moved: a correction may still come
+            v.core->flush();
+            check(size() == before, "a caret move writes no waiting vote");
+            v.composer->forget();
+            v.core->flush();
+            check(size() > before, "leaving the field writes the waiting vote");
+        }
+
         t = Typist();   // the app reports the inline preedit as text: the letter route still learns
         {
             auto dirI = scratch() / "route-b-preedit";
@@ -715,13 +757,41 @@ int main() {
         check(t.composer->composing() && t.list().raw == "3'", "AZERTY: 3' stays an apostrophe", t.list().raw);
         t.key(FcitxKey_Escape);
 
-        t = Typist();
-        t.key(FcitxKey_eacute, KeyState::Shift, 11);   // Shift: the layout's own character
-        check(!t.composer->composing() || t.list().raw != "2", "AZERTY: Shift keeps the character of the layout");
+        // Shift: a French layout sends the digit. Fcitx5 takes Shift out of the key; the raw states have it.
+        const KeyStates shift{KeyState::Shift};
+        struct { int code; KeySym sym; const char *text; bool word; } french[] = {
+            {11, FcitxKey_2, "é", true}, {12, FcitxKey_3, "\"", false}, {14, FcitxKey_5, "(", false}, {15, FcitxKey_6, "-", false},
+            {16, FcitxKey_7, "è", true}, {17, FcitxKey_8, "_", false},   {18, FcitxKey_9, "ç", true}};
+        for (const auto &k : french) {
+            t = Typist();
+            t.press(Key(k.sym), k.code, shift);
+            check(t.composer->composing() == k.word, std::string("AZERTY: Shift starts a word only with a letter: ") + k.text);
+            if (k.word) t.key(FcitxKey_Escape);
+            check(t.client.text == k.text, std::string("AZERTY: Shift gives ") + k.text, t.client.text);
+        }
+        for (auto [code, sym, text] : {std::tuple{10, FcitxKey_1, "1"}, {13, FcitxKey_4, "4"}, {19, FcitxKey_0, "0"}}) {
+            t = Typist();
+            t.press(Key(sym), code, shift);
+            t.key(FcitxKey_Escape);
+            check(t.client.text == text, std::string("AZERTY: Shift still gives ") + text, t.client.text);
+        }
+        t = Typist();   // inside a word: the word, then the character
+        t.type("salam");
+        t.press(Key(FcitxKey_5), 14, shift);
+        check(t.client.text == "سلام(" || t.client.text == "سالم(", "AZERTY: Shift+5 after a word gives (", t.client.text);
+
+        t = Typist();   // Belgian: the key of 8 types ! without Shift
+        t.key(FcitxKey_exclam, KeyStates{}, 17);
         t.key(FcitxKey_Escape);
+        t.client.text.clear();
+        t.press(Key(FcitxKey_8), 17, shift);
+        check(t.client.text == "!", "Belgian: Shift gives what the key typed before", t.client.text);
 
         Settings off;
         off.azertyDigits = false;
+        t = Typist(off);
+        t.press(Key(FcitxKey_2), 11, shift);
+        check(t.list().raw == "2", "AZERTY digits off: Shift gives the digit", t.list().raw);
         t = Typist(off);
         t.key(FcitxKey_eacute, KeyStates{}, 11);
         check(!t.composer->composing() || t.list().raw != "2", "AZERTY digits off: the key gives its character", t.list().raw);
@@ -730,6 +800,10 @@ int main() {
         t = Typist();   // QWERTY is not changed
         t.key(FcitxKey_2, KeyStates{}, 11);
         check(t.composer->composing() && t.list().raw == "2", "QWERTY: the key of 2 gives 2");
+        t.key(FcitxKey_Escape);
+        t.client.text.clear();
+        t.press(Key(FcitxKey_parenleft), 18, shift);
+        check(!t.composer->composing() && t.client.text == "(", "QWERTY: Shift+9 gives (", t.client.text);
     }
 
     {   // other keys while typing

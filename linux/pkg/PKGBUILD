@@ -1,11 +1,11 @@
 # Maintainer: zaki2993
 # Build and install Kanmli for Fcitx5:   cd linux/pkg && makepkg -si
 pkgname=kanmli-fcitx5-git
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 pkgdesc='Arabizi to Arabic input method (Darija first) for Fcitx5'
 arch=('x86_64')
-url='https://github.com/zaki2993/Kanmli'
+url='https://github.com/marouane53/Kanmli'
 # The code is Apache-2.0. The language model is CC BY-NC-SA 4.0: do not sell this package.
 license=('Apache-2.0' 'CC-BY-NC-SA-4.0')
 depends=('fcitx5')
@@ -14,20 +14,14 @@ makedepends=('git' 'cmake' 'make' 'gcc' 'cargo')
 provides=("kanmli-fcitx5=$pkgver")
 conflicts=('kanmli-fcitx5')
 options=('!lto' '!debug')
-source=("kanmli::git+https://github.com/zaki2993/Kanmli.git"
+source=("kanmli::git+https://github.com/marouane53/Kanmli.git"
         "type3arabi-2026120301.dat::https://github.com/marouane53/Kanmli/releases/download/model-2026120301/type3arabi.dat")
 sha256sums=('SKIP'
             'ee62d19aba4c64818ff0bbabcc7d2db9a3abcd8bb629da4fba5982de8a47a9bb')
 
 pkgver() {
   cd kanmli
-  local described
-  # The fork may have no tags yet: then the version is the last release plus the commit count.
-  if described="$(git describe --long --tags --match 'v*' 2>/dev/null)"; then
-    printf '%s\n' "$described" | sed 's/^v//; s/\([^-]*-g\)/r\1/; s/-/./g'
-  else
-    printf '0.4.1.r%s.g%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
-  fi
+  git describe --long --tags --match 'v*' | sed 's/^v//; s/\([^-]*-g\)/r\1/; s/-/./g'
 }
 
 prepare() {

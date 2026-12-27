@@ -94,6 +94,10 @@ void Core::clearContext() {
     if (kn_) kanmli_clear_context(kn_);
 }
 
+void Core::settle() {
+    if (kn_) kanmli_settle(kn_);
+}
+
 CandidateList Core::current() { return kn_ ? toList(kanmli_list(kn_)) : CandidateList{}; }
 
 void Core::setLearning(bool on) {

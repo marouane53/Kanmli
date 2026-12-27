@@ -309,6 +309,16 @@ void run(Instance &inst) {
     CHECK(preedit() == "2");
     frontend->call<ITestFrontend::pushCommitExpectation>("2");
     press(Key(FcitxKey_Escape));
+    // Shift+5 and Shift+2 on AZERTY: the layout gives the digit, Kanmli the other character.
+    frontend->call<ITestFrontend::pushCommitExpectation>("(");
+    CHECK(frontend->call<ITestFrontend::sendKeyEvent>(uuid, Key(FcitxKey_5, KeyState::Shift, 14), false));
+    frontend->call<ITestFrontend::sendKeyEvent>(uuid, Key(FcitxKey_5, KeyState::Shift, 14), true);
+    CHECK(preedit().empty());
+    CHECK(frontend->call<ITestFrontend::sendKeyEvent>(uuid, Key(FcitxKey_2, KeyState::Shift, 11), false));
+    frontend->call<ITestFrontend::sendKeyEvent>(uuid, Key(FcitxKey_2, KeyState::Shift, 11), true);
+    CHECK(preedit() == "é");
+    frontend->call<ITestFrontend::pushCommitExpectation>("é");
+    press(Key(FcitxKey_Escape));
     // Shift+2 (@) and AltGr+2 are not the digit: Fcitx5 removes Shift and AltGr from the key it gives.
     CHECK(!frontend->call<ITestFrontend::sendKeyEvent>(uuid, Key(FcitxKey_at, KeyState::Shift, 11), false));
     frontend->call<ITestFrontend::sendKeyEvent>(uuid, Key(FcitxKey_at, KeyState::Shift, 11), true);

@@ -72,6 +72,8 @@ public:
     CommitResult commit(int index, unsigned how);
     void reset();
     void clearContext();
+    // Typing ended in the text field: the votes that waited for a correction are written.
+    void settle();
     // The list of the word being typed now.
     CandidateList current();
     void setDialect(unsigned dialect);

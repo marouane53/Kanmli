@@ -84,6 +84,7 @@ void *Composer::forget(bool keepHistory) {
     // A reset by the app (the caret moved) does not end an edit: it is learned at the next word.
     if (!keepHistory) {
         finalize();
+        core_.settle();
         history_.clear();
     }
     core_.reset();
@@ -101,6 +102,7 @@ void *Composer::forget(bool keepHistory) {
 // What is remembered about the text before the caret belongs to one context.
 void Composer::dropMemory() {
     finalize();
+    core_.settle();
     core_.clearContext();
     history_.clear();
     anchor_.reset();
@@ -112,6 +114,10 @@ void Composer::dropMemory() {
 
 bool Composer::key(TextClient &client, const Key &key, int code, std::optional<KeyStates> raw) {
     rawStates_ = raw.value_or(key.states());
+    // What the number row types without Shift, for charOf.
+    if (code >= 10 && code <= 19 && !rawStates_.testAny(kModifiers | KeyStates{KeyState::Mod5, KeyState::CapsLock})) {
+        unshifted_[static_cast<size_t>(code - 10)] = Key::keySymToUnicode(key.sym());
+    }
     if (client.id() != lastContext_) {
         if (lastContext_ && !composing()) dropMemory();
         lastContext_ = client.id();
@@ -127,9 +133,18 @@ bool Composer::key(TextClient &client, const Key &key, int code, std::optional<K
 char32_t Composer::charOf(const Key &key, int code) const {
     char32_t c = Key::keySymToUnicode(key.sym());
     if (!settings_.azertyDigits || code < 10 || code > 19) return c;
-    // Shift, AltGr, Alt, Ctrl: the character of the layout as it is.
-    if ((rawStates_ & (kModifiers | KeyStates{KeyState::Mod5})).toInteger() != 0) return c;
     const char32_t digit = U"1234567890"[code - 10];
+    const KeyStates held = rawStates_ & (kModifiers | KeyStates{KeyState::Mod5});
+    // Shift gives the digit on AZERTY. The key gives it without Shift here, so Shift gives the other
+    // character (é " ( - è _ ç), which would be out of reach. 1, 4 and 0 are not changed.
+    // Fcitx5 does not tell the keymap of the desktop: the character is the one the key typed before, and
+    // the French one until then.
+    if (held == KeyStates{KeyState::Shift} && c == digit && digit != '1' && digit != '4' && digit != '0') {
+        const char32_t seen = unshifted_[static_cast<size_t>(code - 10)];
+        return seen != 0 && seen != digit ? seen : U"&é\"'(-è_çà"[code - 10];
+    }
+    // Shift, AltGr, Alt, Ctrl: the character of the layout as it is.
+    if (held.toInteger() != 0) return c;
     if (c == digit) return c;   // QWERTY: nothing to do
     bool inNumber = composing() && !list_.raw.empty() &&
                     std::all_of(list_.raw.begin(), list_.raw.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
@@ -191,6 +206,11 @@ bool Composer::handleIdle(TextClient &client, const Key &key, int code) {
         return true;
     }
     if (isLetterOrDigit(c)) lastArabic_ = false;
+    // The AZERTY rule changed the character: the app would type the one of the layout.
+    if (c != Key::keySymToUnicode(sym)) {
+        client.commit(utf8::UCS4ToUTF8(c));
+        return true;
+    }
     return false;
 }
 
@@ -470,11 +490,19 @@ bool Composer::reopenAfterBackspace(TextClient &client) {
     }
     letterMode_ = false;
     show(client, l);
-    // The choice that was made is highlighted (`sel` counts the items, the raw Latin one included).
-    // (When it was the raw Latin one, nothing in the list is highlighted and Space or Enter keep the Latin.)
+    // The word that was committed is highlighted. It is found by its text: learning may have moved it
+    // since, so its old rank can be another word now. (When it was the raw Latin one, nothing in the
+    // list is highlighted and Space or Enter keep the Latin.)
+    int item = l.sel;
+    for (size_t i = 0; i < l.items.size(); i++) {
+        if (l.items[i].text == a.word) {
+            item = static_cast<int>(i);
+            break;
+        }
+    }
     selected_ = static_cast<int>(l.choiceIndex.size());
     for (size_t i = 0; i < l.choiceIndex.size(); i++) {
-        if (l.choiceIndex[i] == l.sel) selected_ = static_cast<int>(i);
+        if (l.choiceIndex[i] == item) selected_ = static_cast<int>(i);
     }
     showNow(client);
     return true;

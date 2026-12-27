@@ -35,12 +35,17 @@ fi
 
 FILES=(
   "$PREFIX/bin/kanmli-ctl"
-  "$PREFIX/lib/fcitx5/libkanmli.so"
   "$PREFIX/share/fcitx5/addon/kanmli.conf"
   "$PREFIX/share/fcitx5/inputmethod/kanmli.conf"
   "$PREFIX/share/kanmli/type3arabi.dat"
   "$PREFIX/share/kanmli/default-words.tsv"
 )
+# The addon is in the Fcitx5 addon folder of the system: lib on Arch, lib64 on Fedora,
+# lib/<architecture> on Debian.
+for f in "${DESTDIR:-}$PREFIX"/{lib,lib64,lib/*}/fcitx5/libkanmli.so; do
+  if [ "$f" -ef "${DESTDIR:-}${FILES[-1]}" ]; then continue; fi   # lib64 is a link to lib on Arch
+  if [ -e "$f" ] || [ -L "$f" ]; then FILES+=("${f#"${DESTDIR:-}"}"); fi
+done
 DATA="${KANMLI_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/kanmli}"
 while [ "${#DATA}" -gt 1 ] && [ "${DATA%/}" != "$DATA" ]; do DATA="${DATA%/}"; done
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
