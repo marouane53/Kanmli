@@ -314,6 +314,7 @@ bool Composer::handleComposing(TextClient &client, const Key &key, int code) {
     bool arabic = r.arabic || (r.kind == "Number" && before);
     client.commit(utf8::UCS4ToUTF8(arabic ? arabicPunct(c) : c));
     lastArabic_ = arabic;
+    joinerAfter_ = false;
     return true;
 }
 
@@ -599,7 +600,7 @@ void Composer::move(TextClient &client, int delta) {
     if (n == 0) return;
     navigated_ = true;
     if (selected_ >= n) {   // the raw Latin is highlighted: leave it
-        selected_ = delta < 0 ? n - 1 : std::min(delta - 1, n - 1);
+        selected_ = delta < 0 ? std::max(0, n + delta) : std::min(delta - 1, n - 1);
     } else if (delta == 1 || delta == -1) {
         selected_ = (selected_ + delta + n) % n;   // wrap
     } else {

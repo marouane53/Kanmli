@@ -527,6 +527,14 @@ int main() {
         check(t.composer->letterMode(), "after a shortcut the joiner rule is over");
         t.key(FcitxKey_Escape);
 
+        t = Typist();   // the same when punctuation ends the joiner
+        t.type("w");
+        t.client.after = "دم";
+        t.type("?");
+        t.type("i");
+        check(t.client.text == "و؟" && t.composer->letterMode(), "after punctuation the joiner rule is over", t.client.text);
+        t.key(FcitxKey_Escape);
+
         t = Typist(Settings{Dialect::Darija, Dialect::Standard, false});   // learning off
         t.type("salam");
         t.key(FcitxKey_Escape);
@@ -571,6 +579,15 @@ int main() {
         t.key(FcitxKey_d, KeyStates{KeyState::Ctrl, KeyState::Shift});
         check(t.composer->composing() && t.composer->selected() == (t.list().items[0].kind == "RawLatin" ? static_cast<int>(t.list().choices()) : 0),
               "a dialect switch highlights the first item of the core", std::to_string(t.composer->selected()));
+        t = Typist();
+        t.type("salam");
+        t.key(FcitxKey_Escape);
+        t.type(" ");
+        t.type("salam");
+        const int choices = static_cast<int>(t.list().choices());
+        t.key(FcitxKey_Page_Up);
+        check(choices > 5 && t.composer->selected() == choices - 5, "Page Up from the raw Latin goes back five words",
+              std::to_string(t.composer->selected()) + " of " + std::to_string(choices));
 
         t = Typist();   // a digit is also in the list as a number: the raw text is the one that was kept
         t.type("2");
